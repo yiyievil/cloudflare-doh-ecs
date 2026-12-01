@@ -17,6 +17,7 @@
     "GLOBAL_FALLBACK_DOH_URL": "https://cloudflare-dns.com/dns-query",
     "ADBLOCK_ENABLED": "true",
     "ADBLOCK_LIST_URL": "https://github.com/yiyievil/cloudflare-doh-ecs/releases/download/adlist-latest/adlist.txt",
+    "ADBLOCK_PREBUILT": "true",
     "ADBLOCK_RESPONSE": "zeroip"
   },
   "triggers": {

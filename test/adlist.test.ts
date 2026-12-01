@@ -303,4 +303,62 @@ describe("adlist update pipeline", () => {
     );
     expect(stored.split("\n")).toEqual(["example.com", "other.net"]);
   });
+
+  describe("ADBLOCK_PREBUILT fast path", () => {
+    async function storedText(
+      kv: Awaited<ReturnType<typeof envWithRules>>["kv"]
+    ): Promise<string> {
+      const manifest = (await kv.get("adlist:active", "json")) as { active: string };
+      return new TextDecoder().decode(
+        new Uint8Array((await kv.get(manifest.active, "arrayBuffer")) as ArrayBuffer)
+      );
+    }
+
+    it("stores the prebuilt payload verbatim instead of re-parsing it", async () => {
+      const { env, kv } = await envWithRules(undefined, {
+        adlist: null,
+        overrides: { ADBLOCK_PREBUILT: "ON" }
+      });
+      // 中间一行为 hosts 语法：完整路径会把它解析成 middle.example 并重排，
+      // 直通路径必须原样落盘，否则说明解析链没有真的被跳过
+      const payload = "aaa.example\n0.0.0.0 middle.example\nzzz.example";
+      await expect(updateAdList(env, textFetcher(payload))).resolves.toBe("updated");
+      expect(await storedText(kv)).toBe(payload);
+      // 内容未变则不重复写 KV
+      await expect(updateAdList(env, textFetcher(payload))).resolves.toBe("unchanged");
+    });
+
+    it("rejects an HTML interstitial even with a text/plain content type", async () => {
+      const { env } = await envWithRules(undefined, {
+        adlist: null,
+        overrides: { ADBLOCK_PREBUILT: "true" }
+      });
+      await expect(
+        updateAdList(env, textFetcher("<!doctype html><html><body>blocked</body></html>"))
+      ).rejects.toThrow("adlist_html_response");
+    });
+
+    it("rejects CRLF line endings", async () => {
+      const { env } = await envWithRules(undefined, {
+        adlist: null,
+        overrides: { ADBLOCK_PREBUILT: "1" }
+      });
+      await expect(
+        updateAdList(env, textFetcher("aaa.example\r\nzzz.example"))
+      ).rejects.toThrow("adlist_prebuilt_crlf");
+    });
+
+    it("falls back to the full merge path when ADBLOCK_EXTRA_BLOCKLIST is set", async () => {
+      const { env, kv } = await envWithRules(undefined, {
+        adlist: null,
+        overrides: {
+          ADBLOCK_PREBUILT: "true",
+          ADBLOCK_EXTRA_BLOCKLIST: "extra.example"
+        }
+      });
+      await expect(updateAdList(env, textFetcher("aaa.example"))).resolves.toBe("updated");
+      // 走了完整路径：补充黑名单被并入并重新排序
+      expect(await storedText(kv)).toBe("aaa.example\nextra.example");
+    });
+  });
 });

@@ -467,6 +467,74 @@ export async function getAdLists(
   return loadPromise;
 }
 
+const PREBUILT_HTML_PROBE_BYTES = 256;
+
+function isPrebuiltEnabled(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "true" || normalized === "1" || normalized === "on";
+}
+
+function lineEndFrom(data: Uint8Array, start: number): number {
+  let end = start;
+  while (end < data.length && data[end] !== 10) end += 1;
+  return end;
+}
+
+// 最后一个 LF 之后的位置；文件以 LF 结尾时等于 data.length（即空行）
+function lastLineStart(data: Uint8Array): number {
+  let start = data.length;
+  while (start > 0 && data[start - 1] !== 10) start -= 1;
+  return start;
+}
+
+function assertDomainLine(
+  data: Uint8Array,
+  start: number,
+  end: number,
+  emptyCode: string
+): void {
+  if (end <= start) throw new Error(emptyCode);
+  for (let i = start; i < end; i += 1) {
+    const value = data[i] ?? 0;
+    if (value === 13) throw new Error("adlist_prebuilt_crlf");
+    if (!isDomainByte(value)) throw new Error("adlist_prebuilt_invalid");
+  }
+}
+
+// 预构建产物的 O(1) 形态检查：不扫全表，只验最容易出错的几处。
+// - 前 256 字节不是 HTML（被网关/鉴权页顶替是最常见的事故）；
+// - 首行、末行是合法域名字符（顺带挡住 CRLF 与尾部空行）；
+// - 首行必须小于末行（廉价防"整体逆序"这类灾难性错误）。
+// 排序与内容合法性由构建脚本保证：scripts/build-adlist.mjs 已做剪枝 + 字节序排序，
+// 并在 CI 里跑过 inspectAdData；这里再用 sha256 兜住传输层的任何改动。
+function assertPrebuiltList(data: Uint8Array): void {
+  if (data.length < MIN_AD_BYTES || data.length > MAX_AD_BYTES) {
+    throw new Error("adlist_size_invalid");
+  }
+
+  const probe = Math.min(data.length, PREBUILT_HTML_PROBE_BYTES);
+  let head = "";
+  for (let i = 0; i < probe; i += 1) {
+    let value = data[i] ?? 0;
+    if (value >= 65 && value <= 90) value += 32;
+    head += String.fromCharCode(value);
+  }
+  const trimmed = head.trimStart();
+  if (trimmed.startsWith("<!doctype html") || trimmed.startsWith("<html")) {
+    throw new Error("adlist_html_response");
+  }
+
+  const firstEnd = lineEndFrom(data, 0);
+  const lastStart = lastLineStart(data);
+  assertDomainLine(data, 0, firstEnd, "adlist_prebuilt_empty_line");
+  assertDomainLine(data, lastStart, data.length, "adlist_prebuilt_empty_line");
+
+  if (lastStart !== 0 && compareAdLines(data, 0, firstEnd, lastStart, data.length) >= 0) {
+    throw new Error("adlist_prebuilt_unsorted");
+  }
+}
+
 export async function updateAdList(
   env: Env,
   fetcher: typeof fetch = fetch
@@ -501,15 +569,41 @@ export async function updateAdList(
     }
   }
 
+  const extra = new Set<string>();
+  parseDomainSet(env.ADBLOCK_EXTRA_BLOCKLIST ?? "", extra);
+
+  // 预构建直通：离线产物已经规范化、剪枝、排序，Worker 侧再跑一遍解析纯属浪费。
+  // Free 套餐单次请求只有 10ms CPU，整链解析（26 万行实测约 690ms）必定超限，
+  // 所以这里只做 O(1) 形态检查 + sha256 完整性校验，其余信任构建端。
+  // 一旦配置了 ADBLOCK_EXTRA_BLOCKLIST，就必须回到完整路径重新合并与排序。
+  if (isPrebuiltEnabled(env.ADBLOCK_PREBUILT) && extra.size === 0) {
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength < MIN_AD_BYTES || buffer.byteLength > MAX_AD_BYTES) {
+      throw new Error("adlist_size_invalid");
+    }
+    const data = new Uint8Array(buffer);
+    assertPrebuiltList(data);
+    return await commitAdList(env, data);
+  }
+
   const text = await response.text();
   if (text.length > MAX_AD_BYTES) throw new Error("adlist_download_too_large");
   const merged = new Set<string>(normalizeDomainList(text));
   // 用户自定义补充拦截：并入后再统一剪枝排序（anti-AD 出于防误伤会豁免部分域名）
-  parseDomainSet(env.ADBLOCK_EXTRA_BLOCKLIST ?? "", merged);
+  for (const domain of extra) merged.add(domain);
   if (merged.size === 0) throw new Error("adlist_empty");
   const domains = pruneRedundantSubdomains([...merged]);
   const data = encoder.encode(domains.join("\n"));
   inspectAdData(data);
+  return await commitAdList(env, data);
+}
+
+// 落盘：sha256 定版本 → KV 写入 → 回读校验 → manifest 原子切换 → 刷新内存缓存。
+// 直通路径与完整路径共用这一段，保证两条路的完整性与回滚语义完全一致。
+async function commitAdList(
+  env: Env,
+  data: Uint8Array
+): Promise<"updated" | "unchanged"> {
   const buffer = toArrayBuffer(data);
   const sha256 = await sha256Hex(buffer);
   const version = `${VERSION_KEY_PREFIX}${sha256}`;

@@ -53,6 +53,9 @@ https://<你的 Worker 域名>/doh
 
   构建时做白名单剔除与父子域剪枝（父域已在表中就删掉全部子域，拦截语义不变），
   产物按字节序严格排序，KV 中原子切换版本并保留上一版回滚。
+- **构建时做重活，运行时不解析**：`ADBLOCK_PREBUILT=true` 时 Worker 信任离线产物
+  （已规范化、已剪枝、已排序），只做 O(1) 形态检查（非 HTML 页、首末行合法、首行 < 末行）
+  + sha256 完整性校验，跳过整条解析链；配置了 `ADBLOCK_EXTRA_BLOCKLIST` 会自动回退到完整合并路径。
 - **匹配语义**：查询域名或其任意父后缀命中即拦截；白名单优先于黑名单；
   单标签 TLD 不查表，首字节桶为空直接跳过。
 - **伪装链**：上游应答里每一级 CNAME，以及 SVCB / HTTPS（Type 64/65）的 AliasMode
@@ -109,6 +112,7 @@ https://<你的 Worker 域名>/doh
 | `GLOBAL_FALLBACK_DOH_URL` | `https://cloudflare-dns.com/dns-query` |
 | `ADBLOCK_ENABLED` | `true` |
 | `ADBLOCK_LIST_URL` | `https://github.com/yiyievil/cloudflare-doh-ecs/releases/download/adlist-latest/adlist.txt` |
+| `ADBLOCK_PREBUILT` | `true`（信任离线产物，跳过 Worker 侧解析链） |
 | `ADBLOCK_EXTRA_BLOCKLIST` | （空） |
 | `ADBLOCK_ALLOWLIST` | （空） |
 | `ADBLOCK_RESPONSE` | `zeroip` |

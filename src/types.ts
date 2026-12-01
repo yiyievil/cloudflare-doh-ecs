@@ -10,6 +10,9 @@ export interface Env {
   ADBLOCK_EXTRA_BLOCKLIST?: string;
   ADBLOCK_ALLOWLIST?: string;
   ADBLOCK_RESPONSE?: string;
+  // 开启后信任离线构建产物（已规范化/剪枝/排序），跳过 Worker 侧整条解析链，
+  // 以适配 Free 套餐 10ms CPU 限制
+  ADBLOCK_PREBUILT?: string;
   STATS_TOKEN?: string;
 }
 
