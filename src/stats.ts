@@ -9,7 +9,6 @@ const STATS_TOP_MAP_LIMIT = 200;
 const STATS_MAX_AGE_DAYS = 31;
 
 interface StatsState {
-  isolateId: string;
   total: number;
   blocked: number;
   top: Map<string, number>;
@@ -21,8 +20,17 @@ interface StatsState {
   dirty: boolean;
 }
 
+// 注意：不能写成 state.isolateId = crypto.randomUUID()。
+// Workers 禁止在 global scope 生成随机值（deploy 时报 10021 Disallowed operation），
+// 只能在 handler 里首次用到时惰性生成。
+let isolateId: string | null = null;
+
+function currentIsolateId(): string {
+  if (isolateId === null) isolateId = crypto.randomUUID();
+  return isolateId;
+}
+
 const state: StatsState = {
-  isolateId: crypto.randomUUID(),
   total: 0,
   blocked: 0,
   top: new Map<string, number>(),
@@ -75,7 +83,7 @@ function topEntries(map: Map<string, number>): [string, number][] {
 // 把当前 isolate 的计数写入 KV。key 按「日期:isolate」隔离，多 isolate 写入互不覆盖。
 export async function flushStats(env: Env): Promise<void> {
   if (!state.dirty) return;
-  const key = `${STATS_PREFIX}${dateKey()}:${state.isolateId}`;
+  const key = `${STATS_PREFIX}${dateKey()}:${currentIsolateId()}`;
   const payload = {
     total: state.total,
     blocked: state.blocked,
@@ -196,6 +204,7 @@ export async function cleanupStats(env: Env): Promise<number> {
 }
 
 export function resetStatsForTest(): void {
+  isolateId = null;
   state.total = 0;
   state.blocked = 0;
   state.top = new Map<string, number>();
