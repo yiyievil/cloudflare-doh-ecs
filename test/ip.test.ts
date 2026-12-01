@@ -63,14 +63,19 @@ describe("IP and X-Forwarded-For handling", () => {
   });
 
   it("masks IPv4 and IPv6 host bits", () => {
-    const ipv4 = subnetForEcs(parseIp("8.8.4.123"), 24, 56);
+    const ipv4 = subnetForEcs(parseIp("8.8.4.123"), 24, 48);
     expect(ipv4?.network).toEqual(Uint8Array.of(8, 8, 4, 0));
+    const ipv6Default = subnetForEcs(parseIp("2001:4860:1234:56ff::1"), 24, 48);
+    expect(ipv6Default?.prefixLength).toBe(48);
+    expect(ipv6Default?.network.slice(0, 6)).toEqual(
+      Uint8Array.of(0x20, 0x01, 0x48, 0x60, 0x12, 0x34)
+    );
     const ipv6 = subnetForEcs(parseIp("2001:4860:1234:56ff::1"), 24, 57);
     expect(ipv6?.prefixLength).toBe(57);
     expect(ipv6?.network.slice(0, 8)).toEqual(
       Uint8Array.of(0x20, 0x01, 0x48, 0x60, 0x12, 0x34, 0x56, 0x80)
     );
-    expect(subnetForEcs(parseIp("10.0.0.1"), 24, 56)).toBeNull();
+    expect(subnetForEcs(parseIp("10.0.0.1"), 24, 48)).toBeNull();
   });
 
   it("rejects malformed IP strings", () => {

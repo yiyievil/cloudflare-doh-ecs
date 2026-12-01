@@ -34,8 +34,9 @@ import type { Env, WaitUntil } from "./types";
 const MAX_REQUEST_BYTES = 4096;
 const MAX_RESPONSE_BYTES = 65535;
 const UPSTREAM_TIMEOUT_MS = 2000;
+// ECS 掩码：IPv4 /24、IPv6 /48，兼顾 CDN 就近调度与客户端地址隐私。
 const ECS_IPV4_PREFIX = 24;
-const ECS_IPV6_PREFIX = 56;
+const ECS_IPV6_PREFIX = 48;
 const DNS_CONTENT_TYPE = "application/dns-message";
 const CACHE_MIN_TTL = 30;
 const CACHE_MAX_TTL = 1800;
@@ -451,13 +452,16 @@ function kickStaleRefresh(
   ctx: WaitUntil,
   originalQuery: Uint8Array,
   parsed: DnsMessageInfo,
-  subnet: EcsSubnet | null
+  subnet: EcsSubnet | null,
+  domestic: boolean
 ): void {
   if (refreshInflight.has(cacheKey)) return;
   refreshInflight.add(cacheKey);
   const task = (async () => {
     try {
-      const domestic = await determineDomestic(env, parsed);
+      // 复用主路已选定的分组与有效子网，避免后台刷新写入不同视角的结果。
+      // 先让出若干微任务，确保 stale 应答先交还调用方，后台刷新不占用主路时间。
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
       const forwardedQuery = rewriteEcs(originalQuery, parsed, subnet);
       const result = await resolveFromUpstreams(
         domestic ? "domestic" : "global",
@@ -534,16 +538,33 @@ async function handleDns(
   }
   const adVersion = adLists?.block?.version ?? null;
 
-  let subnet: EcsSubnet | null = null;
+  const domestic = await determineDomestic(env, parsed);
+  // 测试环境或直接 fetch 构造的请求可能没有 Cloudflare 的 cf 元数据。
+  const country = (request.cf as { country?: string } | undefined)?.country;
+
+  let clientSubnet: EcsSubnet | null = null;
   try {
     const ip =
       clientIpFromXff(request.headers.get("x-forwarded-for")) ??
       clientIpFromSingleHeader(request.headers.get("cf-connecting-ip"));
-    subnet = subnetForEcs(ip, ECS_IPV4_PREFIX, ECS_IPV6_PREFIX);
+    clientSubnet = subnetForEcs(ip, ECS_IPV4_PREFIX, ECS_IPV6_PREFIX);
   } catch {
     return dnsResponse(buildDnsError(originalQuery, 2, parsed.question));
   }
-  const subnetKey = subnetKeyOf(subnet);
+
+  // 国内域名经海外代理访问时，XFF 是代理出口 IP：有兜底配置就改用国内视角；
+  // 海外域名在大陆直连时不注入大陆 ECS，避免海外 CDN 把流量调度回大陆。
+  let effectiveSubnet: EcsSubnet | null;
+  if (domestic) {
+    effectiveSubnet =
+      config.domesticEcsFallback !== null && country !== undefined && country !== "CN"
+        ? config.domesticEcsFallback
+        : clientSubnet;
+  } else {
+    effectiveSubnet = country === "CN" ? null : clientSubnet;
+  }
+  // 缓存键必须跟随实际注入的 ECS，不同视角不得共享 CDN 解析结果。
+  const subnetKey = subnetKeyOf(effectiveSubnet);
   const cacheKey = dnsCacheKey(parsed, dnssecDo(parsed), subnetKey);
 
   // 缓存命中 / stale-while-revalidate
@@ -562,7 +583,16 @@ async function handleDns(
     if (now <= entry.staleUntil) {
       recordCacheHit(true);
       if (ctx !== undefined) {
-        kickStaleRefresh(cacheKey, env, config, ctx, originalQuery, parsed, subnet);
+        kickStaleRefresh(
+          cacheKey,
+          env,
+          config,
+          ctx,
+          originalQuery,
+          parsed,
+          effectiveSubnet,
+          domestic
+        );
       }
       return dnsResponse(withTransactionId(entry.body, originalQuery), 200);
     }
@@ -571,7 +601,7 @@ async function handleDns(
 
   let forwardedQuery: Uint8Array;
   try {
-    forwardedQuery = rewriteEcs(originalQuery, parsed, subnet);
+    forwardedQuery = rewriteEcs(originalQuery, parsed, effectiveSubnet);
   } catch (error) {
     if (error instanceof DnsFormatError) {
       return dnsResponse(buildDnsError(originalQuery, 1, parsed.question));
@@ -579,7 +609,6 @@ async function handleDns(
     return dnsResponse(buildDnsError(originalQuery, 2, parsed.question));
   }
 
-  const domestic = await determineDomestic(env, parsed);
   const group = domestic ? "domestic" : "global";
   const result = await resolveFromUpstreams(
     group,

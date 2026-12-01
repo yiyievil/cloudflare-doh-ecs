@@ -15,7 +15,7 @@ function option(code: number, data: number[]): Uint8Array {
 describe("EDNS Client Subnet rewriting", () => {
   it("adds an OPT with an IPv4 /24 ECS", () => {
     const query = makeQuery();
-    const subnet = subnetForEcs(parseIp("8.8.4.123"), 24, 56);
+    const subnet = subnetForEcs(parseIp("8.8.4.123"), 24, 48);
     const output = rewriteEcs(query, parseDnsMessage(query), subnet);
     const parsed = parseDnsMessage(output);
     expect(parsed.additionalCount).toBe(1);
@@ -54,7 +54,7 @@ describe("EDNS Client Subnet rewriting", () => {
       udpSize: 4096,
       optTtl: 0x8000
     });
-    const subnet = subnetForEcs(parseIp("1.1.1.129"), 25, 56);
+    const subnet = subnetForEcs(parseIp("1.1.1.129"), 25, 48);
     const output = rewriteEcs(query, parseDnsMessage(query), subnet);
     const parsed = parseDnsMessage(output);
     expect(parsed.opt?.class).toBe(4096);
@@ -82,7 +82,7 @@ describe("EDNS Client Subnet rewriting", () => {
       rewriteEcs(
         query,
         parseDnsMessage(query),
-        subnetForEcs(parseIp("8.8.8.8"), 24, 56)
+        subnetForEcs(parseIp("8.8.8.8"), 24, 48)
       )
     ).toThrowError("truncated_edns_option_data");
   });
@@ -106,7 +106,7 @@ describe("EDNS Client Subnet rewriting", () => {
       rewriteEcs(
         combined,
         parsed,
-        subnetForEcs(parseIp("8.8.8.8"), 24, 56)
+        subnetForEcs(parseIp("8.8.8.8"), 24, 48)
       )
     ).toThrowError("opt_must_be_last_additional");
   });

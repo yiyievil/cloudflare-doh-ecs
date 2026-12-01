@@ -48,6 +48,42 @@ describe("worker configuration", () => {
     expect(() => readConfig({ ...base(), ...override })).toThrow();
   });
 
+  it("defaults domestic ECS fallback to null and parses public IPv4/IPv6 subnets", () => {
+    expect(readConfig(base()).domesticEcsFallback).toBeNull();
+
+    const ipv4 = readConfig({ ...base(), DOMESTIC_ECS_FALLBACK: " 1.2.3.99 " })
+      .domesticEcsFallback;
+    expect(ipv4).toMatchObject({
+      family: 1,
+      prefixLength: 24,
+      network: Uint8Array.of(1, 2, 3, 0)
+    });
+
+    const ipv6 = readConfig({
+      ...base(),
+      DOMESTIC_ECS_FALLBACK: "2001:4860:1234:5678::1"
+    }).domesticEcsFallback;
+    expect(ipv6?.family).toBe(2);
+    expect(ipv6?.prefixLength).toBe(48);
+    expect(ipv6?.network.slice(0, 6)).toEqual(
+      Uint8Array.of(0x20, 0x01, 0x48, 0x60, 0x12, 0x34)
+    );
+  });
+
+  it.each([
+    "not-an-ip",
+    "1.2.3.4/24",
+    "10.0.0.1",
+    "192.168.1.1",
+    "198.51.100.1",
+    "fc00::1",
+    "2001:db8::1"
+  ])("rejects invalid domestic ECS fallback %s", (value) => {
+    expect(() => readConfig({ ...base(), DOMESTIC_ECS_FALLBACK: value })).toThrow(
+      "invalid_domestic_ecs_fallback"
+    );
+  });
+
   it("parses ad blocking options", () => {
     expect(readConfig(base())).toMatchObject({
       adblockEnabled: true,

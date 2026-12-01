@@ -13,7 +13,8 @@
 - 支持 RFC 8484 DoH GET 和 POST 请求
 - 国内域名使用 AliDNS，失败后回退腾讯 DNSPod
 - 其他域名使用 Google DNS，失败后回退 Cloudflare DNS
-- 默认启用 ECS：IPv4 固定使用 `/24`，IPv6 固定使用 `/56`
+- 默认启用 ECS：IPv4 固定使用 `/24`，IPv6 固定使用 `/48`
+- 国内域名支持境外代理兜底 ECS；海外域名在大陆直连时不注入大陆 ECS
 - 国内域名规则通过 Workers KV 和 Cron Trigger 自动更新
 - 广告/追踪域名拦截：CI 离线聚合 [anti-AD](https://anti-ad.net/) + [AWAvenue](https://github.com/TG-Twilight/AWAvenue-Ads-Rule) + [hagezi Pro](https://github.com/hagezi/dns-blocklists) 三源，
   每日发布到 Release 资产，Worker 只负责下载与查表（首字节桶索引 + 桶内二分），
@@ -115,6 +116,7 @@ https://<你的 Worker 域名>/doh
 | `DOH_PATH` | `/doh` |
 | `DOMESTIC_DOH_URL` | `https://dns.alidns.com/dns-query` |
 | `DOMESTIC_FALLBACK_DOH_URL` | `https://doh.pub/dns-query` |
+| `DOMESTIC_ECS_FALLBACK` | （空；填单个公网 IPv4/IPv6 地址） |
 | `GLOBAL_DOH_URL` | `https://dns.google/dns-query` |
 | `GLOBAL_FALLBACK_DOH_URL` | `https://cloudflare-dns.com/dns-query` |
 | `ADBLOCK_ENABLED` | `true` |
@@ -130,7 +132,10 @@ https://<你的 Worker 域名>/doh
 
 ## 注意
 - 部分受限网络环境无法访问 .workers.dev 域名，需绑定自有域名或另外使用 CDN 以达到加速访问目的。
-- ECS 地址优先取自 `X-Forwarded-For` 中最左侧的合法公网 IP；没有有效地址时回退到 `CF-Connecting-IP`，并自动掩码为 IPv4 `/24` 或 IPv6 `/56`。注意：DNS 请求本身经代理转发时，该地址是代理出口 IP——这对走代理的国外域名恰好是最优视角；国内域名建议按 `config/doh-only.yaml` 直连国内 DoH，ECS 才是家宽视角。
+- ECS 地址优先取自 `X-Forwarded-For` 中最左侧的合法公网 IP；没有有效地址时回退到 `CF-Connecting-IP`，并自动掩码为 IPv4 `/24` 或 IPv6 `/48`。DNS 请求经代理转发时该地址是代理出口 IP：
+  - **国内域名**：若 Cloudflare 请求国家码非 `CN` 且配置了 `DOMESTIC_ECS_FALLBACK`，改用该公网 IP 的 `/24`（IPv4）或 `/48`（IPv6）子网，让国内 CDN 按用户所在城市运营商网段就近调度；未配置或国家码为 `CN` 时使用客户端真实地址。兜底值请填用户本地的公网 IP（例如家宽出口），私网/保留地址会被配置校验拒绝。
+  - **海外域名**：若请求国家码为 `CN`（客户端直连 DoH），不向海外上游注入大陆 ECS，并清除客户端自带的 ECS，避免海外 CDN 把节点调度回大陆；其他情况沿用客户端地址，代理出口视角正好匹配海外流量。
+  - 缓存键包含实际生效的 ECS 视角，兜底网段、直连网段与不注入 ECS 的请求互不污染；缓存命中路径不增加上游查询，解析速度不受影响。
 - DNS 响应缓存的键覆盖完整 question 与 ECS 子网，缓存时长取上游应答的最小 TTL（限制在 30 秒 – 30 分钟）；条目过期后 30 分钟内可 stale-while-revalidate：立即用旧值应答并后台刷新。
 - 广告列表的首次引导与每日更新需一次性处理约 26 万条域名（约 5 MB）；若触发套餐 CPU 限制导致失败，会自动退避重试，已入库的列表继续生效，不影响正常拦截。查询路径仅做 sha256 完整性校验与桶内二分，单次命中约 1–4 微秒；首字节桶索引在建表时一次算好，38 次二分下界定位，算法本体耗时约 0.1 ms（首次调用含 JIT 预热约 1 ms）。
 - 每个上游超时为 2 秒；对冲并行下，最坏等待约 2 秒。

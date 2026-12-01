@@ -39,6 +39,64 @@ function craftUpstreamResponse(query: Uint8Array, records: CraftRecord[]): Uint8
   return concatBytes(parts);
 }
 
+// Node 的 Request 没有 Cloudflare 的 cf 元数据；按需注入国家码以模拟边缘视角。
+function requestWithCountry(request: Request, country?: string): Request {
+  if (country !== undefined) {
+    Object.defineProperty(request, "cf", { value: { country }, configurable: true });
+  }
+  return request;
+}
+
+function ecsOptionDataOf(message: Uint8Array): number[] | null {
+  const opt = parseDnsMessage(message).opt;
+  if (opt === null) return null;
+  let offset = opt.rdataStart;
+  while (offset < opt.rdataEnd) {
+    const code = readU16(message, offset);
+    const length = readU16(message, offset + 2);
+    if (offset + 4 + length > opt.rdataEnd) return null;
+    if (code === 8) return Array.from(message.slice(offset + 4, offset + 4 + length));
+    offset += 4 + length;
+  }
+  return null;
+}
+
+function captureForwarded(): Uint8Array[] {
+  const forwarded: Uint8Array[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = new Uint8Array(init?.body as ArrayBuffer);
+      forwarded.push(body);
+      return new Response(toArrayBuffer(makeResponseFromQuery(body)), {
+        headers: { "content-type": "application/dns-message" }
+      });
+    })
+  );
+  return forwarded;
+}
+
+function postDnsQuery(
+  env: Parameters<typeof handleRequest>[1],
+  name: string,
+  type: number,
+  headers: Record<string, string>,
+  country?: string,
+  query = makeQuery(name, type)
+): Promise<Response> {
+  return handleRequest(
+    requestWithCountry(
+      new Request("https://worker.example/doh", {
+        method: "POST",
+        headers: { "content-type": "application/dns-message", ...headers },
+        body: toArrayBuffer(query)
+      }),
+      country
+    ),
+    env
+  );
+}
+
 describe("DoH worker", () => {
   beforeEach(() => {
     resetRuleCacheForTest();
@@ -859,6 +917,95 @@ describe("performance: SWR cache and hedged upstreams", () => {
     expect(body.cacheHitRate).toBe(50);
     expect(body.upstreamCount).toBe(1);
     expect(body.upstreamAvgMs).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe("ECS subnet selection", () => {
+  beforeEach(() => {
+    resetRuleCacheForTest();
+    resetAdListCacheForTest();
+    resetDnsCacheForTest();
+    resetStatsForTest();
+    vi.restoreAllMocks();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+
+  it("uses the domestic fallback behind an overseas proxy without polluting other subnets", async () => {
+    const { env } = await envWithRules(undefined, {
+      overrides: { DOMESTIC_ECS_FALLBACK: "1.2.3.99" }
+    });
+    const forwarded = captureForwarded();
+
+    await postDnsQuery(env, "www.qq.com", 1, { "x-forwarded-for": "8.8.4.123" }, "US");
+    expect(ecsOptionDataOf(forwarded[0] ?? new Uint8Array())).toEqual([
+      0, 1, 24, 0, 1, 2, 3
+    ]);
+
+    await postDnsQuery(env, "www.qq.com", 1, { "x-forwarded-for": "8.8.4.123" }, "CN");
+    expect(forwarded).toHaveLength(2); // 两种视角必须分键缓存
+    expect(ecsOptionDataOf(forwarded[1] ?? new Uint8Array())).toEqual([
+      0, 1, 24, 0, 8, 8, 4
+    ]);
+
+    await postDnsQuery(
+      env,
+      "www.qq.com",
+      28,
+      { "x-forwarded-for": "2001:4860:1234:5678::1" },
+      "CN"
+    );
+    expect(ecsOptionDataOf(forwarded[2] ?? new Uint8Array())).toEqual([
+      0, 2, 48, 0, 0x20, 0x01, 0x48, 0x60, 0x12, 0x34
+    ]);
+  });
+
+  it("strips mainland ECS from global domains on direct CN requests", async () => {
+    const { env } = await envWithRules(undefined, {
+      overrides: { DOMESTIC_ECS_FALLBACK: "1.2.3.99" }
+    });
+    const forwarded = captureForwarded();
+    const oldEcs = new Uint8Array(11);
+    writeU16(oldEcs, 0, 8);
+    writeU16(oldEcs, 2, 7);
+    oldEcs[5] = 1;
+    oldEcs[6] = 24;
+    oldEcs.set([9, 9, 9, 9], 7);
+
+    await postDnsQuery(
+      env,
+      "example.net",
+      1,
+      { "x-forwarded-for": "8.8.4.123" },
+      "CN",
+      makeQuery("example.net", 1, { optOptions: oldEcs })
+    );
+    expect(ecsOptionDataOf(forwarded[0] ?? new Uint8Array())).toBeNull();
+
+    await postDnsQuery(env, "example.net", 1, { "x-forwarded-for": "8.8.4.123" }, "US");
+    expect(forwarded).toHaveLength(2);
+    expect(ecsOptionDataOf(forwarded[1] ?? new Uint8Array())).toEqual([
+      0, 1, 24, 0, 8, 8, 4
+    ]);
+  });
+
+  it("keeps the original client ECS when cf metadata and fallback are absent", async () => {
+    const { env } = await envWithRules();
+    const forwarded = captureForwarded();
+
+    await postDnsQuery(env, "www.qq.com", 1, { "x-forwarded-for": "8.8.4.123" });
+    expect(ecsOptionDataOf(forwarded[0] ?? new Uint8Array())).toEqual([
+      0, 1, 24, 0, 8, 8, 4
+    ]);
+
+    await postDnsQuery(
+      env,
+      "example.net",
+      1,
+      { "x-forwarded-for": "2001:4860:1234:5678::1" }
+    );
+    expect(ecsOptionDataOf(forwarded[1] ?? new Uint8Array())).toEqual([
+      0, 2, 48, 0, 0x20, 0x01, 0x48, 0x60, 0x12, 0x34
+    ]);
   });
 });
 

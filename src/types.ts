@@ -3,6 +3,9 @@ export interface Env {
   DOH_PATH?: string;
   DOMESTIC_DOH_URL?: string;
   DOMESTIC_FALLBACK_DOH_URL?: string;
+  // 国内域名经海外代理访问 DoH 时使用的兜底 ECS 地址（单个公网 IPv4/IPv6）；
+  // 缺省为空，此时沿用客户端真实来源 IP。
+  DOMESTIC_ECS_FALLBACK?: string;
   GLOBAL_DOH_URL?: string;
   GLOBAL_FALLBACK_DOH_URL?: string;
   ADBLOCK_ENABLED?: string;

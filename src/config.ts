@@ -1,4 +1,4 @@
-import { isGlobalUnicast, parseIp } from "./ip";
+import { isGlobalUnicast, parseIp, subnetForEcs, type EcsSubnet } from "./ip";
 import { DEFAULT_ADBLOCK_LIST_URL } from "./adlist";
 import type { Env } from "./types";
 
@@ -13,6 +13,7 @@ export type AdblockResponseMode = "nxdomain" | "zeroip" | "empty";
 export interface WorkerConfig {
   path: string;
   domesticUrls: readonly [string, string];
+  domesticEcsFallback: EcsSubnet | null;
   globalUrls: readonly [string, string];
   adblockEnabled: boolean;
   adblockListUrl: string;
@@ -63,6 +64,19 @@ function validateUpstream(value: string | undefined, fallback: string): string {
   return url.toString();
 }
 
+// 国内兜底 ECS：只接受单个公网 IP，按与查询路径一致的掩码（IPv4 /24、IPv6 /48）归一化。
+function validateDomesticEcsFallback(value: string | undefined): EcsSubnet | null {
+  const trimmed = value?.trim() ?? "";
+  if (trimmed === "") return null;
+  const ip = parseIp(trimmed);
+  if (ip === null || !isGlobalUnicast(ip)) {
+    throw new Error("invalid_domestic_ecs_fallback");
+  }
+  const subnet = subnetForEcs(ip, 24, 48);
+  if (subnet === null) throw new Error("invalid_domestic_ecs_fallback");
+  return subnet;
+}
+
 function validateAdblockEnabled(value: string | undefined): boolean {
   if (value === undefined) return true;
   const normalized = value.trim().toLowerCase();
@@ -90,6 +104,7 @@ export function readConfig(env: Env): WorkerConfig {
       validateUpstream(env.DOMESTIC_DOH_URL, DEFAULT_DOMESTIC),
       validateUpstream(env.DOMESTIC_FALLBACK_DOH_URL, DEFAULT_DOMESTIC_FALLBACK)
     ],
+    domesticEcsFallback: validateDomesticEcsFallback(env.DOMESTIC_ECS_FALLBACK),
     globalUrls: [
       validateUpstream(env.GLOBAL_DOH_URL, DEFAULT_GLOBAL),
       validateUpstream(env.GLOBAL_FALLBACK_DOH_URL, DEFAULT_GLOBAL_FALLBACK)
