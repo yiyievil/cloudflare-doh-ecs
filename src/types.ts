@@ -13,6 +13,9 @@ export interface Env {
   // 开启后信任离线构建产物（已规范化/剪枝/排序），跳过 Worker 侧整条解析链，
   // 以适配 Free 套餐 10ms CPU 限制
   ADBLOCK_PREBUILT?: string;
+  // "external"：规则由 GitHub Actions 直推 KV，Worker 既不下载也不自更新；
+  // "worker"（默认）：沿用 Worker 自己下载 + 解析改库的老路径
+  ADBLOCK_SYNC_MODE?: string;
   STATS_TOKEN?: string;
 }
 

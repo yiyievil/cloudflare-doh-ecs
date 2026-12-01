@@ -17,13 +17,6 @@ const BOOTSTRAP_TIMEOUT_MS = 15_000;
 const VERSION_KEY_PREFIX = "adlist:data:";
 const encoder = new TextEncoder();
 
-// 从版本 key（adlist:data:<sha256>）中取出哈希；格式不符返回 null。
-function hashFromVersionKey(version: string): string | null {
-  if (!version.startsWith(VERSION_KEY_PREFIX)) return null;
-  const hash = version.slice(VERSION_KEY_PREFIX.length);
-  return /^[0-9a-f]{64}$/.test(hash) ? hash : null;
-}
-
 export interface AdBlockData {
   version: string;
   data: Uint8Array;
@@ -397,19 +390,17 @@ async function readAdManifest(env: Env): Promise<RuleManifest | null> {
 }
 
 // 版本 key 形如 adlist:data:<sha256>，哈希即数据的完整性凭证。
-// 加载时用 sha256 校验（硬件加速，约 2ms/2MB）替代全量扫描校验，
-// 因为内容格式已在更新入库前由 inspectAdData 把过关。
+// 冷启动只校验字节数：正文的 sha256 已由 CI 侧（scripts/push-adlist-kv.mjs）
+// 在写入时回读核对过，这里再算一次 5MB 哈希纯属白烧 20ms CPU。
 async function loadAdVersion(
   env: Env,
   version: string,
-  expectedHash: string | null,
+  expectedSize: number | null,
   now: number
 ): Promise<AdBlockData | null> {
   const buffer = await env.RULES_KV.get(version, "arrayBuffer");
   if (buffer === null) return null;
-  if (expectedHash !== null && (await sha256Hex(buffer)) !== expectedHash) {
-    return null;
-  }
+  if (expectedSize !== null && buffer.byteLength !== expectedSize) return null;
   const data = new Uint8Array(buffer);
   return { version, data, buckets: buildFirstByteBuckets(data), checkedAt: now };
 }
@@ -432,16 +423,12 @@ async function refreshLists(
     }
     let block = cachedLists?.block ?? null;
     if (block === null || block.version !== manifest.active) {
-      const active = await loadAdVersion(env, manifest.active, manifest.sha256, now);
+      const active = await loadAdVersion(env, manifest.active, manifest.size, now);
       if (active !== null) {
         block = active;
       } else if (manifest.previous !== null) {
-        const previous = await loadAdVersion(
-          env,
-          manifest.previous,
-          hashFromVersionKey(manifest.previous),
-          now
-        );
+        // 回退版本没有可信的 size 记录，只按存在性加载
+        const previous = await loadAdVersion(env, manifest.previous, null, now);
         if (previous !== null) block = previous;
       }
       if (block !== null) block = { ...block, checkedAt: now };
@@ -473,6 +460,11 @@ function isPrebuiltEnabled(value: string | undefined): boolean {
   if (value === undefined) return false;
   const normalized = value.trim().toLowerCase();
   return normalized === "true" || normalized === "1" || normalized === "on";
+}
+
+// external：规则由 CI 直推 KV，Worker 只读不写（Cron 的广告更新 CPU 归零）
+export function isExternalAdSync(env: Env): boolean {
+  return (env.ADBLOCK_SYNC_MODE ?? "").trim().toLowerCase() === "external";
 }
 
 function lineEndFrom(data: Uint8Array, start: number): number {
@@ -667,6 +659,8 @@ async function commitAdList(
 export async function ensureAdLists(env: Env): Promise<AdBlockLists | null> {
   const current = await getAdLists(env);
   if (current !== null && current.block !== null) return current;
+  // 外部模式：KV 里没有就等 CI 推，Worker 不自行下载（也就没有 CPU 与超时问题）
+  if (isExternalAdSync(env)) return current;
   if (lastBootstrapFailureAt !== 0 && Date.now() - lastBootstrapFailureAt < BOOTSTRAP_RETRY_MS) {
     return current;
   }

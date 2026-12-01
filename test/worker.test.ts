@@ -1,6 +1,6 @@
 import { concatBytes, readU16, toArrayBuffer, writeU16, writeU32 } from "../src/binary";
 import { parseDnsMessage } from "../src/dns";
-import { handleRequest, resetAdListCacheForTest, resetDnsCacheForTest, resetStatsForTest } from "../src/index";
+import { handleRequest, resetAdListCacheForTest, resetDnsCacheForTest, resetStatsForTest, runScheduledTasks } from "../src/index";
 import { flushStats } from "../src/stats";
 import { updateAdList } from "../src/adlist";
 import { resetRuleCacheForTest } from "../src/rules";
@@ -859,5 +859,47 @@ describe("performance: SWR cache and hedged upstreams", () => {
     expect(body.cacheHitRate).toBe(50);
     expect(body.upstreamCount).toBe(1);
     expect(body.upstreamAvgMs).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe("cron scheduling", () => {
+  beforeEach(() => {
+    resetRuleCacheForTest();
+    resetAdListCacheForTest();
+    resetDnsCacheForTest();
+    resetStatsForTest();
+    vi.restoreAllMocks();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+
+  function stubOfflineFetch(): string[] {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        urls.push(String(input));
+        throw new TypeError("offline");
+      })
+    );
+    return urls;
+  }
+
+  it("does not refresh the adlist during cron in external sync mode", async () => {
+    const { env } = await envWithRules(undefined, {
+      adlist: null,
+      overrides: { ADBLOCK_SYNC_MODE: "external" }
+    });
+    const urls = stubOfflineFetch();
+
+    await runScheduledTasks(env);
+    expect(urls.some((url) => url.includes("anti-ad.net") || url.includes("adlist"))).toBe(false);
+  });
+
+  it("still refreshes the adlist during cron in worker mode", async () => {
+    const { env } = await envWithRules(undefined, { adlist: null });
+    const urls = stubOfflineFetch();
+
+    await runScheduledTasks(env);
+    expect(urls).toContain("https://anti-ad.net/domains.txt");
   });
 });

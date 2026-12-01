@@ -15,7 +15,7 @@ import {
 import { rewriteEcs } from "./ecs";
 import { clientIpFromSingleHeader, clientIpFromXff, subnetForEcs, type EcsSubnet } from "./ip";
 import { ensureRules, isDomesticDomain, updateRules } from "./rules";
-import { classifyDomain, ensureAdLists, getAdLists, updateAdList, type AdBlockLists } from "./adlist";
+import { classifyDomain, ensureAdLists, getAdLists, isExternalAdSync, updateAdList, type AdBlockLists } from "./adlist";
 import {
   cleanupStats,
   flushStats,
@@ -645,12 +645,10 @@ export async function handleRequest(request: Request, env: Env, ctx?: WaitUntil)
 }
 
 export async function runScheduledTasks(env: Env): Promise<void> {
-  await Promise.allSettled([
-    updateRules(env),
-    updateAdList(env),
-    flushStats(env),
-    cleanupStats(env)
-  ]);
+  const tasks: Promise<unknown>[] = [updateRules(env), flushStats(env), cleanupStats(env)];
+  // external 模式下规则由 CI 直推 KV，Cron 不再下载/解析，广告更新 CPU 为 0
+  if (!isExternalAdSync(env)) tasks.push(updateAdList(env));
+  await Promise.allSettled(tasks);
 }
 
 export { resetDnsCacheForTest, resetStatsForTest, resetAdListCacheForTest };

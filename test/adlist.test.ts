@@ -9,9 +9,10 @@ import {
   pruneRedundantSubdomains,
   resetAdListCacheForTest,
   updateAdList,
-  ADLIST_ALLOWLIST_KEY
+  ADLIST_ALLOWLIST_KEY,
+  ADLIST_MANIFEST_KEY
 } from "../src/adlist";
-import { envWithRules } from "./helpers";
+import { envWithRules, makeAdListBytes, seedAdList } from "./helpers";
 
 function textFetcher(body: string): typeof fetch {
   return vi.fn(async () => {
@@ -304,8 +305,7 @@ describe("adlist update pipeline", () => {
     expect(stored.split("\n")).toEqual(["example.com", "other.net"]);
   });
 
-  describe("ADBLOCK_PREBUILT fast path", () => {
-    async function storedText(
+  describe("ADBLOCK_PREBUILT fast path", () => {    async function storedText(
       kv: Awaited<ReturnType<typeof envWithRules>>["kv"]
     ): Promise<string> {
       const manifest = (await kv.get("adlist:active", "json")) as { active: string };
@@ -360,5 +360,69 @@ describe("adlist update pipeline", () => {
       // 走了完整路径：补充黑名单被并入并重新排序
       expect(await storedText(kv)).toBe("aaa.example\nextra.example");
     });
+  });
+});
+
+describe("external sync mode", () => {
+  beforeEach(() => {
+    resetAdListCacheForTest();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+
+  it("never bootstraps over the network when KV has no data yet", async () => {
+    const { env } = await envWithRules(undefined, {
+      adlist: null,
+      overrides: { ADBLOCK_SYNC_MODE: "external" }
+    });
+    const fetchMock = vi.fn(async () => {
+      return new Response("doubleclick.net", { headers: { "content-type": "text/plain" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const lists = await ensureAdLists(env);
+    expect(lists?.block ?? null).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("still downloads when the mode stays worker", async () => {
+    const { env } = await envWithRules(undefined, { adlist: null });
+    const fetchMock = vi.fn(async () => {
+      return new Response("doubleclick.net", { headers: { "content-type": "text/plain" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const lists = await ensureAdLists(env);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(classifyDomain(lists!, "doubleclick.net")).toBe("block");
+  });
+});
+
+describe("adlist loading integrity", () => {
+  beforeEach(() => {
+    resetAdListCacheForTest();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+
+  it("falls back to the previous version when active bytes mismatch manifest size", async () => {
+    const { env, kv } = await envWithRules(undefined, { adlist: null });
+    // 先放一版健康数据，作为可回退的 previous
+    const previousVersion = await seedAdList(kv, makeAdListBytes());
+
+    // 再伪造一份 active：字节数与 manifest.size 对不上（模拟写入被截断）
+    await kv.put("adlist:data:broken", new TextEncoder().encode("aaa.example").buffer);
+    await kv.put(
+      ADLIST_MANIFEST_KEY,
+      JSON.stringify({
+        active: "adlist:data:broken",
+        previous: previousVersion,
+        sha256: "0".repeat(64),
+        size: 4096,
+        updatedAt: new Date(0).toISOString()
+      })
+    );
+
+    const lists = await getAdLists(env, Date.now(), true);
+    expect(lists?.block?.version).toBe(previousVersion);
+    expect(classifyDomain(lists!, "doubleclick.net")).toBe("block");
   });
 });

@@ -18,6 +18,7 @@
     "ADBLOCK_ENABLED": "true",
     "ADBLOCK_LIST_URL": "https://github.com/yiyievil/cloudflare-doh-ecs/releases/download/adlist-latest/adlist.txt",
     "ADBLOCK_PREBUILT": "true",
+    "ADBLOCK_SYNC_MODE": "external",
     "ADBLOCK_RESPONSE": "zeroip"
   },
   "triggers": {
