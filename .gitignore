@@ -5,3 +5,8 @@ dist/
 *.log
 manual-upload/
 *.tsbuildinfo
+
+# 本地凭据：只留模板进仓库，真实 .env 永不提交
+.env
+.env.*
+!.env.example
