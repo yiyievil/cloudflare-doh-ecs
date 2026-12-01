@@ -150,6 +150,18 @@ ADLIST_SOURCES="https://a/list.txt,https://b/list.txt" node scripts/build-adlist
 RUN_NET_TESTS=1 npx vitest run test/adlist.real.test.ts
 ```
 
+### 一个 dry-run 查不出来的坑
+
+`npm run deploy:dry-run` 只做打包，**不做 Workers 的运行时校验**。如果模块顶层（global scope）
+执行了异步 I/O、定时器或随机值，本地全绿、一上传就报：
+
+```
+Disallowed operation called within global scope ... [code: 10021]
+```
+
+这类调用必须挪进 handler（或改成 handler 里首次使用时的惰性初始化）。
+部署前想提前发现，用 `npx wrangler dev --local` 真跑一次 workerd 比 dry-run 靠谱。
+
 ## 许可证
 
 MIT
