@@ -1,0 +1,5 @@
+# 追加黑名单（可选）：每行一个域名，随每日构建并入主列表。
+# 支持 # 注释、纯域名、||domain^ 与 hosts（0.0.0.0 domain）三种写法。
+# 例：
+#   ads.example.com
+#   ||tracker.example.net^

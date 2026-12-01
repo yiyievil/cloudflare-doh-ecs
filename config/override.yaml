@@ -6,7 +6,7 @@
 #  - 仅做分流，不含 DNS 配置（DNS 走订阅自带，或用 doh-only.yaml）
 #  - 国内直连，海外走「🎯 分流主组」
 #  - 「🎯 分流主组」自动包含当前订阅所有节点，切换任意订阅仍生效
-#  - 广告 / 恶意域名拦截：anti-AD 专项规则集 + geosite 兜底（双层）
+#  - 广告 / 恶意域名拦截：anti-AD + AWAvenue + meta-rules-dat 三层规则集
 #
 #  注意：若需 DNS 净化，请同时导入 doh-only.yaml（两个可并存）
 # ============================================================
@@ -18,7 +18,10 @@
     include-all: true
     include-all-proxies: true
 
-# ---------- 2. 广告拦截规则集（anti-AD，每日自动更新） ----------
+# ---------- 2. 广告拦截规则集（每日自动更新，三层互补） ----------
+#  anti-ad      国内 App 广告覆盖最好，自带防误伤治理
+#  awavenue-ads 秋风广告规则，补国内开屏 / 信息流
+#  category-ads-all  海外追踪域名兜底（mrs 二进制格式，加载更快）
 +rule-providers:
   anti-ad:
     type: http
@@ -27,16 +30,32 @@
     interval: 86400
     path: ./rules/anti-ad.yaml
     url: https://anti-ad.net/clash.yaml
+  awavenue-ads:
+    type: http
+    behavior: domain
+    format: yaml
+    interval: 86400
+    path: ./rules/awavenue-ads.yaml
+    url: https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/Filters/AWAvenue-Ads-Rule-Clash.yaml
+  category-ads-all:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    path: ./rules/category-ads-all.mrs
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.mrs
 
 # ---------- 3. 整体分流规则 ----------
 # 海外流量走「🎯 分流主组」。切换该组的节点，海外流量跟随。
 # 无论切换哪个订阅，「🎯 分流主组」都会自动包含该订阅所有节点。
 +rules:
   # 3.1 广告 / 恶意 / 追踪 域名拦截
-  # anti-AD 对国内 App 广告覆盖更好；geosite 作第二层兜底。
-  # 若某些 App 出现加载异常重试，可把 REJECT 改为 REJECT-DROP。
-  - RULE-SET,anti-ad,REJECT
-  - GEOSITE,category-ads-all,REJECT
+  # 用 REJECT-DROP 而不是 REJECT：前者直接丢弃连接，不给广告 SDK 快速重试的机会；
+  # 若某些 App 出现卡首屏（等不到 FIN 超时），把对应规则改回 REJECT 即可。
+  - RULE-SET,anti-ad,REJECT-DROP
+  - RULE-SET,awavenue-ads,REJECT-DROP
+  - RULE-SET,category-ads-all,REJECT-DROP
+  - GEOSITE,category-ads-all,REJECT-DROP
   - GEOSITE,private,REJECT
 
   # 3.2 国内域名/IP 直连（不绕路，速度快）

@@ -2,6 +2,7 @@ import { concatBytes, readU16, toArrayBuffer, writeU16, writeU32 } from "../src/
 import { parseDnsMessage } from "../src/dns";
 import { handleRequest, resetAdListCacheForTest, resetDnsCacheForTest, resetStatsForTest } from "../src/index";
 import { flushStats } from "../src/stats";
+import { updateAdList } from "../src/adlist";
 import { resetRuleCacheForTest } from "../src/rules";
 import { encodeName, envWithRules, makeQuery, makeResponseFromQuery, MemoryKv } from "./helpers";
 
@@ -337,7 +338,7 @@ describe("ad blocking", () => {
     });
   }
 
-  it("answers NXDOMAIN for blocklisted domains without contacting upstreams", async () => {
+  it("answers NXDOMAIN with a negative-caching SOA for blocklisted domains", async () => {
     const { env } = await envWithRules();
     const fetchMock = stubUpstream();
     vi.stubGlobal("fetch", fetchMock);
@@ -353,7 +354,9 @@ describe("ad blocking", () => {
     const body = new Uint8Array(await response.arrayBuffer());
     expect(readU16(body, 2) & 0xf).toBe(3); // NXDOMAIN
     expect(parseDnsMessage(body).question.name.ruleName).toBe("ads.g.doubleclick.net");
-    expect(response.headers.get("cache-control")).toBe("public, max-age=30");
+    // 负缓存：Authority 区必须带 1 条 SOA，否则部分 OS 解析器不会缓存拦截结论
+    expect(parseDnsMessage(body).authorityCount).toBe(1);
+    expect(response.headers.get("cache-control")).toBe("public, max-age=300");
   });
 
   it("forwards queries for allowlisted domains even when blacklisted", async () => {
@@ -476,6 +479,75 @@ describe("ad blocking", () => {
     );
     expect(readU16(new Uint8Array(await blocked.arrayBuffer()), 2) & 0xf).toBe(3);
   });
+
+  it("blocks HTTPS (type 65) alias-mode targets and caches the verdict", async () => {
+    const { env } = await envWithRules();
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const query = new Uint8Array(init?.body as ArrayBuffer);
+      // HTTPS AliasMode：SvcPriority(2) + TargetName
+      const rdata = concatBytes([Uint8Array.of(0, 0), encodeName("doubleclick.net")]);
+      const response = craftUpstreamResponse(query, [{ type: 65, rdata }]);
+      return new Response(toArrayBuffer(response), {
+        headers: { "content-type": "application/dns-message" }
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const buildRequest = (): Request =>
+      new Request("https://worker.example/doh", {
+        method: "POST",
+        headers: { "content-type": "application/dns-message" },
+        body: toArrayBuffer(makeQuery("media.brand.example", 65))
+      });
+
+    const first = await handleRequest(buildRequest(), env);
+    const firstBody = new Uint8Array(await first.arrayBuffer());
+    expect(readU16(firstBody, 2) & 0xf).toBe(3); // NXDOMAIN
+    expect(first.headers.get("cache-control")).toBe("public, max-age=300");
+
+    // 同一个伪装域名再次查询：命中拦截缓存，不再付上游 RTT
+    const second = await handleRequest(buildRequest(), env);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(readU16(new Uint8Array(await second.arrayBuffer()), 2) & 0xf).toBe(3);
+  });
+
+  it("invalidates cached answers when the adlist version changes", async () => {
+    const { env } = await envWithRules();
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+        calls += 1;
+        const query = new Uint8Array(init?.body as ArrayBuffer);
+        return new Response(
+          toArrayBuffer(craftUpstreamResponse(query, [
+            { type: 1, ttl: 600, rdata: Uint8Array.of(7, 7, 7, calls) }
+          ])),
+          { headers: { "content-type": "application/dns-message" } }
+        );
+      })
+    );
+    const buildRequest = (): Request =>
+      new Request("https://worker.example/doh", {
+        method: "POST",
+        headers: { "content-type": "application/dns-message" },
+        body: toArrayBuffer(makeQuery("version-check.example.net", 1))
+      });
+
+    await handleRequest(buildRequest(), env);
+    await handleRequest(buildRequest(), env);
+    expect(calls).toBe(1); // 第二次命中缓存
+
+    // 换一版拦截表：旧缓存绑定的 adVersion 已过期，必须回源
+    await updateAdList(
+      env,
+      vi.fn(async () => new Response("new-blocked.example", {
+        headers: { "content-type": "text/plain" }
+      })) as unknown as typeof fetch
+    );
+    await handleRequest(buildRequest(), env);
+    expect(calls).toBe(2);
+  });
+
 
   it("honors allowlisted CNAME chains", async () => {
     // answer: CNAME → hm.baidu.com（白名单豁免）

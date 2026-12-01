@@ -15,8 +15,9 @@
 - 其他域名使用 Google DNS，失败后回退 Cloudflare DNS
 - 默认启用 ECS：IPv4 固定使用 `/24`，IPv6 固定使用 `/56`
 - 国内域名规则通过 Workers KV 和 Cron Trigger 自动更新
-- 广告/追踪域名拦截：每日自动同步 [anti-AD](https://anti-ad.net/) 列表到 KV，
-  白名单豁免、CNAME 伪装链检查、可配置拦截响应（NXDOMAIN / 0.0.0.0 / NOERROR 空）
+- 广告/追踪域名拦截：CI 离线聚合 [anti-AD](https://anti-ad.net/) + [AWAvenue](https://github.com/TG-Twilight/AWAvenue-Ads-Rule) + [hagezi Pro](https://github.com/hagezi/dns-blocklists) 三源，
+  每日发布到 Release 资产，Worker 只负责下载与查表（首字节桶索引 + 桶内二分），
+  白名单豁免、CNAME / SVCB / HTTPS 伪装链检查、可配置拦截响应（NXDOMAIN / 0.0.0.0 / NOERROR 空）
 - 解析加速：上游对冲请求（主路 250ms 未应答即启动备路，先到先用）、
   SWR 过期缓存（过期后立即用旧值应答并后台刷新， stale 窗口 30 分钟）、
   缓存时长遵循上游 TTL（30 秒 – 30 分钟）
@@ -36,20 +37,36 @@ DoH 地址：
 https://<你的 Worker 域名>/doh
 ```
 
-首次查询会自动下载并初始化国内域名规则与广告拦截列表（约 2 MB，仅该次查询稍慢）。
+首次查询会自动下载并初始化国内域名规则与广告拦截列表（约 5 MB，仅该次查询稍慢）。
 每日 Cron 会同时更新国内域名规则和广告拦截列表。
 
 ## 广告拦截
 
-- **数据源**：[anti-AD](https://anti-ad.net/domains.txt)（聚合国内外的 DNS 级拦截列表，自带防误伤治理），每日 Cron 更新，KV 中原子切换版本并保留上一版回滚。
-- **匹配语义**：查询域名或其任意父后缀命中即拦截；白名单优先于黑名单。
-- **CNAME 伪装链**：上游应答中每级 CNAME 指向的域名都会再次核对黑/白名单，专治追踪域名借品牌域名 CNAME 伪装。
+- **数据源**：三源离线聚合，由 GitHub Actions 每天 UTC 02:30 重建并覆盖 Release 资产 `adlist-latest`
+  （早于 Worker 的 03:17 Cron，Worker 拉到的永远是当天版本）：
+
+  | 源 | 特点 |
+  |---|---|
+  | [anti-AD](https://anti-ad.net/domains.txt) | 国内外混合，国内 App 广告覆盖好，自带防误伤治理 |
+  | [AWAvenue](https://github.com/TG-Twilight/AWAvenue-Ads-Rule)（hosts） | 国内开屏 / 信息流广告 |
+  | [hagezi Pro](https://github.com/hagezi/dns-blocklists)（adblock） | 海外追踪域名覆盖广 |
+
+  构建时做白名单剔除与父子域剪枝（父域已在表中就删掉全部子域，拦截语义不变），
+  产物按字节序严格排序，KV 中原子切换版本并保留上一版回滚。
+- **匹配语义**：查询域名或其任意父后缀命中即拦截；白名单优先于黑名单；
+  单标签 TLD 不查表，首字节桶为空直接跳过。
+- **伪装链**：上游应答里每一级 CNAME，以及 SVCB / HTTPS（Type 64/65）的 AliasMode
+  目标域名都会再次核对黑/白名单，专治追踪域名借品牌域名伪装。
 - **拦截响应**（`ADBLOCK_RESPONSE`）：
-  - `nxdomain`（默认）：返回 NXDOMAIN，行为最干净；
-  - `zeroip`：A 查询返回 `0.0.0.0`、AAAA 返回 `::`（其余类型返回 NOERROR 空），对反复重试的 App 广告 SDK 更平顺；
+  - `zeroip`（默认）：A 查询返回 `0.0.0.0`、AAAA 返回 `::`（其余类型返回 NOERROR 空），对反复重试的 App 广告 SDK 更平顺；
+  - `nxdomain`：返回 NXDOMAIN 并附带 RFC 2308 负缓存 SOA，让客户端/OS 自己记住拦截结论；
   - `empty`：一律返回 NOERROR 空 answer。
+- **缓存**：拦截结论与其 `Cache-Control: max-age=300` 一起进内存缓存，
+  同一伪装域名不会反复触发上游 RTT；拦截表版本变更时旧缓存立即作废。
 - **自定义**：
-  - `ADBLOCK_EXTRA_BLOCKLIST`：追加自选拦截域名（空格/逗号分隔），随每日更新一并入库；
+  - `config/adblock-extra.txt`：构建期追加黑名单（可提交进仓库，进版本管理）；
+  - `config/adblock-allowlist.txt`：构建期白名单，优先于所有黑名单源；
+  - `ADBLOCK_EXTRA_BLOCKLIST`：运行期追加拦截域名（空格/逗号分隔），随每日更新一并入库；
   - `ADBLOCK_ALLOWLIST`：环境变量白名单；也可在 KV 写入 `adlist:allowlist` 键（同样格式），两者合并生效；
   - `ADBLOCK_ENABLED=false` 一键关闭拦截。
 - **效果可观测**：设置 `STATS_TOKEN` 后访问 `https://<你的 Worker 域名>/stats?token=<STATS_TOKEN>`，
@@ -63,7 +80,8 @@ https://<你的 Worker 域名>/doh
 - `doh-only.yaml`：**国内域名直连阿里/腾讯 DoH**（解析最快、家宽 ECS 节点最准），
   国外域名走自建 DoH（代理出口视角 + 净化）；请配合 `override.yaml` 使用，
   由其规则层在连接层拦截国内广告；
-- `override.yaml`：整体分流 + anti-AD 的 Clash 规则集作为客户端侧第二层拦截。
+- `override.yaml`：整体分流 + anti-AD / AWAvenue / category-ads-all 三层 Clash 规则集，
+  广告动作 `REJECT-DROP`（直接丢包，不给 SDK 快速重试的机会）。
 
 进一步提速（可选）：把客户端切到 fake-ip 模式并开启域名嗅探，
 国外域名改为在代理出口远程解析，CDN 亲和性最优；自建 DoH 只负责国内与净化兜底。
@@ -90,10 +108,10 @@ https://<你的 Worker 域名>/doh
 | `GLOBAL_DOH_URL` | `https://dns.google/dns-query` |
 | `GLOBAL_FALLBACK_DOH_URL` | `https://cloudflare-dns.com/dns-query` |
 | `ADBLOCK_ENABLED` | `true` |
-| `ADBLOCK_LIST_URL` | `https://anti-ad.net/domains.txt` |
+| `ADBLOCK_LIST_URL` | `https://github.com/yiyievil/cloudflare-doh-ecs/releases/download/adlist-latest/adlist.txt` |
 | `ADBLOCK_EXTRA_BLOCKLIST` | （空） |
 | `ADBLOCK_ALLOWLIST` | （空） |
-| `ADBLOCK_RESPONSE` | `nxdomain` |
+| `ADBLOCK_RESPONSE` | `zeroip` |
 | `STATS_TOKEN` | （空，不开启则 `/stats` 返回 404） |
 
 国内域名规则来自 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) 的 `direct-list.txt`，每天自动更新。
@@ -102,7 +120,7 @@ https://<你的 Worker 域名>/doh
 - 部分受限网络环境无法访问 .workers.dev 域名，需绑定自有域名或另外使用 CDN 以达到加速访问目的。
 - ECS 地址优先取自 `X-Forwarded-For` 中最左侧的合法公网 IP；没有有效地址时回退到 `CF-Connecting-IP`，并自动掩码为 IPv4 `/24` 或 IPv6 `/56`。注意：DNS 请求本身经代理转发时，该地址是代理出口 IP——这对走代理的国外域名恰好是最优视角；国内域名建议按 `config/doh-only.yaml` 直连国内 DoH，ECS 才是家宽视角。
 - DNS 响应缓存的键覆盖完整 question 与 ECS 子网，缓存时长取上游应答的最小 TTL（限制在 30 秒 – 30 分钟）；条目过期后 30 分钟内可 stale-while-revalidate：立即用旧值应答并后台刷新。
-- 广告列表的首次引导与每日更新需一次性处理约 10.8 万条域名（约 130ms CPU）；若触发套餐 CPU 限制导致失败，会自动退避重试，已入库的列表继续生效，不影响正常拦截。查询路径仅做 sha256 完整性校验与二分查找，开销在毫秒级。
+- 广告列表的首次引导与每日更新需一次性处理约 26 万条域名（约 5 MB）；若触发套餐 CPU 限制导致失败，会自动退避重试，已入库的列表继续生效，不影响正常拦截。查询路径仅做 sha256 完整性校验与桶内二分，单次命中约 1–4 微秒；首字节桶索引在建表时一次算好，38 次二分下界定位，算法本体耗时约 0.1 ms（首次调用含 JIT 预热约 1 ms）。
 - 每个上游超时为 2 秒；对冲并行下，最坏等待约 2 秒。
 - DNS 层拦截无法覆盖"广告与正文同域名"的场景（如部分信息流广告），这类需浏览器级（uBlock）或网关级方案补充。
 - 本项目不提供公共 DNS 服务的滥用防护，公开部署时建议配合 Cloudflare WAF 或限速规则。
@@ -116,6 +134,14 @@ npm install
 npm run typecheck
 npm test
 npm run deploy:dry-run
+```
+
+离线重建拦截列表（三源聚合 + 剪枝 + 排序，产物可直接喂给 Worker）：
+
+```bash
+node scripts/build-adlist.mjs dist/adlist.txt
+# 换源：
+ADLIST_SOURCES="https://a/list.txt,https://b/list.txt" node scripts/build-adlist.mjs dist/adlist.txt
 ```
 
 联网端到端验证（下载真实 anti-AD 列表，默认跳过）：

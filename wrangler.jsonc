@@ -16,7 +16,8 @@
     "GLOBAL_DOH_URL": "https://dns.google/dns-query",
     "GLOBAL_FALLBACK_DOH_URL": "https://cloudflare-dns.com/dns-query",
     "ADBLOCK_ENABLED": "true",
-    "ADBLOCK_RESPONSE": "nxdomain"
+    "ADBLOCK_LIST_URL": "https://github.com/yiyievil/cloudflare-doh-ecs/releases/download/adlist-latest/adlist.txt",
+    "ADBLOCK_RESPONSE": "zeroip"
   },
   "triggers": {
     "crons": ["17 3 * * *"]

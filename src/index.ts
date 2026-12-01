@@ -1,6 +1,7 @@
 import { toArrayBuffer } from "./binary";
 import {
   buildDnsError,
+  buildNxdomainWithSoa,
   buildSinkholeResponse,
   cnameChainTargets,
   DnsFormatError,
@@ -39,6 +40,8 @@ const DNS_CONTENT_TYPE = "application/dns-message";
 const CACHE_MIN_TTL = 30;
 const CACHE_MAX_TTL = 1800;
 const CACHE_DEFAULT_TTL = 60;
+// 拦截结果的缓存时长：广告 SDK 会高频重试同一域名，让客户端自己记住拦截结论
+const BLOCKED_CACHE_TTL = 300;
 // 过期后仍可立即应答的窗口；应答同时后台刷新（stale-while-revalidate）
 const STALE_WINDOW_MS = 30 * 60 * 1000;
 // 主路上游超过该时长未应答即启动备路对冲，先到先用
@@ -51,6 +54,8 @@ interface DnsCacheEntry {
   expiresAt: number;
   staleUntil: number;
   maxAge: number;
+  // 写入时生效的拦截表版本；规则库更新后旧条目立即作废，避免继续放行已拉黑的域名
+  adVersion: string | null;
 }
 const dnsCache = new Map<string, DnsCacheEntry>();
 const refreshInflight = new Set<string>();
@@ -108,7 +113,12 @@ function withTransactionId(body: Uint8Array, query: Uint8Array): Uint8Array {
   return copy;
 }
 
-function dnsCacheSet(key: string, body: Uint8Array, ttlSeconds: number): void {
+function dnsCacheSet(
+  key: string,
+  body: Uint8Array,
+  ttlSeconds: number,
+  adVersion: string | null
+): void {
   if (key === "") return;
   if (dnsCache.size >= DNS_CACHE_MAX_SIZE) {
     // 简单淘汰：删除最早插入的条目
@@ -120,7 +130,8 @@ function dnsCacheSet(key: string, body: Uint8Array, ttlSeconds: number): void {
     body: body.slice(),
     expiresAt,
     staleUntil: expiresAt + STALE_WINDOW_MS,
-    maxAge: ttlSeconds
+    maxAge: ttlSeconds,
+    adVersion
   });
 }
 
@@ -404,7 +415,7 @@ function buildBlockedBody(
   if (config.adblockResponse === "empty") {
     return buildDnsError(query, 0, question);
   }
-  return buildDnsError(query, 3, question);
+  return buildNxdomainWithSoa(query, question);
 }
 
 async function determineDomestic(env: Env, parsed: DnsMessageInfo): Promise<boolean> {
@@ -457,17 +468,24 @@ function kickStaleRefresh(
       if (result === null) return;
       recordUpstreamLatency(result.elapsedMs);
       const lists = await getAdLists(env);
+      const adVersion = lists?.block?.version ?? null;
       if (lists !== null) {
         const chainBlocked = firstBlockedCname(lists, result.info, result.body);
         if (chainBlocked !== null) {
-          // 域名在条目存续期间被列入黑名单：撤销缓存
+          // 域名在条目存续期间被列入黑名单：把拦截结论顶掉旧缓存，
+          // 否则每次过期都要为同一个伪装域名再打一次上游
           recordBlocked(chainBlocked);
-          dnsCache.delete(cacheKey);
+          dnsCacheSet(
+            cacheKey,
+            buildBlockedBody(originalQuery, config, parsed.question),
+            BLOCKED_CACHE_TTL,
+            adVersion
+          );
           return;
         }
       }
       const ttl = clampTtl(minAnswerTtl(result.info) ?? CACHE_DEFAULT_TTL);
-      dnsCacheSet(cacheKey, result.body, ttl);
+      dnsCacheSet(cacheKey, result.body, ttl, adVersion);
     } catch {
       // 后台刷新失败保持静默，旧条目继续可用直到滑出 stale 窗口。
     } finally {
@@ -507,9 +525,14 @@ async function handleDns(
     adLists = await ensureAdLists(env);
     if (adLists !== null && classifyDomain(adLists, qname) === "block") {
       recordBlocked(qname);
-      return dnsResponse(buildBlockedBody(originalQuery, config, parsed.question), 200, CACHE_MIN_TTL);
+      return dnsResponse(
+        buildBlockedBody(originalQuery, config, parsed.question),
+        200,
+        BLOCKED_CACHE_TTL
+      );
     }
   }
+  const adVersion = adLists?.block?.version ?? null;
 
   let subnet: EcsSubnet | null = null;
   try {
@@ -524,7 +547,12 @@ async function handleDns(
   const cacheKey = dnsCacheKey(parsed, dnssecDo(parsed), subnetKey);
 
   // 缓存命中 / stale-while-revalidate
-  const entry = cacheKey === "" ? undefined : dnsCache.get(cacheKey);
+  let entry = cacheKey === "" ? undefined : dnsCache.get(cacheKey);
+  // 拦截表版本变了就整体作废，避免继续用旧判定
+  if (entry !== undefined && entry.adVersion !== adVersion) {
+    dnsCache.delete(cacheKey);
+    entry = undefined;
+  }
   const now = Date.now();
   if (entry !== undefined) {
     if (now <= entry.expiresAt) {
@@ -568,12 +596,16 @@ async function handleDns(
     const chainBlocked = firstBlockedCname(adLists, result.info, result.body);
     if (chainBlocked !== null) {
       recordBlocked(chainBlocked);
-      return dnsResponse(buildBlockedBody(originalQuery, config, parsed.question), 200, CACHE_MIN_TTL);
+      // 拦截结论入缓存：伪装域名会以固定 CNAME / HTTPS 指向被拉黑目标，
+      // 不缓存就要为每次查询付一次上游 RTT
+      const blockedBody = buildBlockedBody(originalQuery, config, parsed.question);
+      dnsCacheSet(cacheKey, blockedBody, BLOCKED_CACHE_TTL, adVersion);
+      return dnsResponse(blockedBody, 200, BLOCKED_CACHE_TTL);
     }
   }
 
   const ttl = clampTtl(minAnswerTtl(result.info) ?? CACHE_DEFAULT_TTL);
-  dnsCacheSet(cacheKey, result.body, ttl);
+  dnsCacheSet(cacheKey, result.body, ttl, adVersion);
   return dnsResponse(result.body, 200, ttl);
 }
 

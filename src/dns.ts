@@ -313,7 +313,11 @@ export function buildDnsError(
   return concatBytes([header, encodeQuestion(question)]);
 }
 
-const SINKHOLE_TTL = 60;
+const SINKHOLE_TTL = 300;
+// NXDOMAIN 的 RFC 2308 负缓存 TTL：与拦截响应的 Cache-Control 对齐
+const NEGATIVE_TTL = 300;
+// SOA RDATA：MNAME(1) + RNAME(1) + SERIAL/REFRESH/RETRY/EXPIRE/MINIMUM(5×4)
+const SOA_RDATA_LENGTH = 22;
 
 // 广告域名 sinkhole 应答：A 查询返回 0.0.0.0，AAAA 返回 ::；
 // 其余类型无法伪造记录，返回 null 由调用方改用 NOERROR 空 answer。
@@ -343,25 +347,77 @@ export function buildSinkholeResponse(
   return concatBytes([header, encodeQuestion(question), answer]);
 }
 
-// 提取 answer 区所有 CNAME 指向的域名，用于追踪链检查。
+// NXDOMAIN 应答，并在 Authority 区附一条最小 RFC 2308 SOA（TTL 300s）。
+// 只回 NXDOMAIN 而不给 SOA 时，部分客户端/OS 解析器不会做负缓存，
+// 拦截域名会被反复重查；SOA 的 MINIMUM 就是负缓存生存时间。
+export function buildNxdomainWithSoa(
+  request: Uint8Array,
+  question: DnsQuestion
+): Uint8Array {
+  const header = new Uint8Array(DNS_HEADER_LENGTH);
+  const id = request.length >= 2 ? readU16(request, 0) : 0;
+  const requestFlags = request.length >= 4 ? readU16(request, 2) : 0;
+  writeU16(header, 0, id);
+  writeU16(
+    header,
+    2,
+    0x8000 | (requestFlags & 0x7800) | (requestFlags & 0x0110) | 0x0400 | 0x0080 | 3
+  );
+  writeU16(header, 4, 1);
+  writeU16(header, 8, 1);
+
+  const soa = new Uint8Array(12 + SOA_RDATA_LENGTH);
+  writeU16(soa, 0, 0xc00c); // owner 复用 question 名，避免重复编码
+  writeU16(soa, 2, 6); // SOA
+  writeU16(soa, 4, 1); // IN
+  writeU32(soa, 6, NEGATIVE_TTL);
+  writeU16(soa, 10, SOA_RDATA_LENGTH);
+  let offset = 12;
+  soa[offset] = 0; // MNAME = .（根）
+  offset += 1;
+  soa[offset] = 0; // RNAME = .（根）
+  offset += 1;
+  writeU32(soa, offset, 1); // SERIAL
+  offset += 4;
+  writeU32(soa, offset, 1800); // REFRESH
+  offset += 4;
+  writeU32(soa, offset, 900); // RETRY
+  offset += 4;
+  writeU32(soa, offset, 604800); // EXPIRE
+  offset += 4;
+  writeU32(soa, offset, NEGATIVE_TTL); // MINIMUM
+  return concatBytes([header, encodeQuestion(question), soa]);
+}
+
+// 提取 answer 区所有 CNAME / SVCB / HTTPS 指向的域名，用于追踪链检查。
+// HTTPS（65）与 SVCB（64）的 AliasMode 目标写在 rdata 的 TargetName 字段，
+// 经它可以直接把品牌域名指向追踪域名，只查 CNAME 会整条漏掉。
 export function cnameChainTargets(
   info: DnsMessageInfo,
   message: Uint8Array
 ): string[] {
   const targets: string[] = [];
   for (const record of info.answers) {
-    if (record.type !== 5) continue;
+    const isCname = record.type === 5;
+    const isAliasMode = record.type === 64 || record.type === 65;
+    if (!isCname && !isAliasMode) continue;
+    let nameOffset = record.rdataStart;
+    if (isAliasMode) {
+      // SvcPriority(2) + TargetName
+      if (record.rdataEnd - record.rdataStart < 3) continue;
+      nameOffset = record.rdataStart + 2;
+    }
     try {
-      const target = parseName(message, record.rdataStart);
+      const target = parseName(message, nameOffset);
       if (
         target.ruleName !== null &&
-        target.ruleName.length > 0 &&
+        target.labels.length > 0 &&
         !targets.includes(target.ruleName)
       ) {
         targets.push(target.ruleName);
       }
     } catch {
-      // 单条 CNAME 解析失败不影响其余记录的检查。
+      // 单条记录解析失败不影响其余记录的检查。
     }
   }
   return targets;

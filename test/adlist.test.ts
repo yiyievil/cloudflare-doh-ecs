@@ -1,10 +1,12 @@
 import {
+  buildFirstByteBuckets,
   classifyDomain,
   DEFAULT_ADBLOCK_LIST_URL,
   ensureAdLists,
   getAdLists,
   inspectAdData,
   normalizeDomainList,
+  pruneRedundantSubdomains,
   resetAdListCacheForTest,
   updateAdList,
   ADLIST_ALLOWLIST_KEY
@@ -31,6 +33,70 @@ describe("adlist normalization", () => {
       "localhost",
       "xn--fiq228c.com"
     ]);
+  });
+
+  it("parses plain, adblock, exception and hosts syntaxes", () => {
+    const text = [
+      "# plain comment",
+      "! adblock comment",
+      "plain.example",
+      "||adblock.example^",
+      "||important.example^$important",
+      "||thirdparty.example^$third-party,script",
+      "||exempt.example^",
+      "@@||exempt.example^",
+      "0.0.0.0 hosts-a.example hosts-b.example",
+      "127.0.0.1 localhost",
+      "*.wildcard.example",
+      "0.0.0.0 # 只有注释，没有域名",
+      "10.1.2.3 bare-ip.example"
+    ].join("\n");
+    expect(normalizeDomainList(text)).toEqual([
+      "adblock.example",
+      "bare-ip.example",
+      "hosts-a.example",
+      "hosts-b.example",
+      "important.example",
+      "plain.example",
+      "thirdparty.example",
+      "wildcard.example"
+    ]);
+  });
+
+  it("prunes subdomains whose parent is already listed", () => {
+    expect(
+      pruneRedundantSubdomains([
+        "ads.example.com",
+        "example.com",
+        "tracker.ad.example.com",
+        "other.net",
+        "deep.a.other.net"
+      ])
+    ).toEqual(["example.com", "other.net"]);
+  });
+
+  it("builds first-byte buckets that line up with the stored offsets", () => {
+    const bytes = new TextEncoder().encode(
+      "ads.example.com\ncnzz.com\ndoubleclick.net\nhm.baidu.com"
+    );
+    const buckets = buildFirstByteBuckets(bytes);
+    expect(bytes.length).toBe(53);
+    // '-'、数字、'_' 都没有条目：空桶
+    expect([buckets[0x2d * 2], buckets[0x2d * 2 + 1]]).toEqual([0, 0]);
+    expect([buckets[0x30 * 2], buckets[0x30 * 2 + 1]]).toEqual([0, 0]);
+    // 'a' → ads.example.com（0..16）
+    expect([buckets[97 * 2], buckets[97 * 2 + 1]]).toEqual([0, 16]);
+    // 'c' → cnzz.com（16..25）
+    expect([buckets[99 * 2], buckets[99 * 2 + 1]]).toEqual([16, 25]);
+    // 'd' → doubleclick.net（25..41）
+    expect([buckets[100 * 2], buckets[100 * 2 + 1]]).toEqual([25, 41]);
+    // 'h' → hm.baidu.com（41..53）
+    expect([buckets[104 * 2], buckets[104 * 2 + 1]]).toEqual([41, 53]);
+    // 中间没有条目的字母是空桶，'z' 落到末尾
+    expect([buckets[101 * 2], buckets[101 * 2 + 1]]).toEqual([41, 41]);
+    expect([buckets[122 * 2], buckets[122 * 2 + 1]]).toEqual([53, 53]);
+    // 非法首字节恒为空桶
+    expect([buckets[65 * 2], buckets[65 * 2 + 1]]).toEqual([0, 0]);
   });
 
   it("validates stored form strictly", () => {
@@ -62,6 +128,17 @@ describe("adlist classification", () => {
     expect(classifyDomain(lists!, "hm.baidu.com.evil.example")).toBe("none");
     expect(classifyDomain(lists!, "baidu.com")).toBe("none");
     expect(classifyDomain(lists!, "qq.com")).toBe("none");
+  });
+
+  it("skips single-label TLD lookups entirely", async () => {
+    // 表里只有 "net"：查询 doubleclick.net 不应因为点分后缀命中 "net"
+    const { env } = await envWithRules(undefined, {
+      adlist: new TextEncoder().encode("net")
+    });
+    const lists = await ensureAdLists(env);
+    expect(lists?.block).not.toBeNull();
+    expect(classifyDomain(lists!, "doubleclick.net")).toBe("none");
+    expect(classifyDomain(lists!, "net")).toBe("none");
   });
 
   it("allows allowlisted domains even when also blacklisted", async () => {
@@ -192,11 +269,38 @@ describe("adlist update pipeline", () => {
       adlist: null,
       overrides: { ADBLOCK_LIST_URL: "https://mirror.example/domains.txt" }
     });
-    const fetcher = vi.fn(async (input: string | URL | Request) => {
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       expect(String(input)).toBe("https://mirror.example/domains.txt");
+      // GitHub Release 资产是 302 跳转，必须跟随
+      expect(init?.redirect).toBe("follow");
       return new Response("blocked.example", { headers: { "content-type": "text/plain" } });
     }) as unknown as typeof fetch;
     await updateAdList(env, fetcher);
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects redirects that land on plain http", async () => {
+    const { env } = await envWithRules(undefined, { adlist: null });
+    const fetcher = vi.fn(async () => {
+      const response = new Response("blocked.example", {
+        headers: { "content-type": "text/plain" }
+      });
+      Object.defineProperty(response, "url", { value: "http://mirror.example/list.txt" });
+      return response;
+    }) as unknown as typeof fetch;
+    await expect(updateAdList(env, fetcher)).rejects.toThrow("adlist_insecure_redirect");
+  });
+
+  it("prunes redundant subdomains before storing", async () => {
+    const { env, kv } = await envWithRules(undefined, { adlist: null });
+    await updateAdList(
+      env,
+      textFetcher("ads.example.com\nexample.com\ntracker.example.com\nother.net")
+    );
+    const manifest = (await kv.get("adlist:active", "json")) as { active: string };
+    const stored = new TextDecoder().decode(
+      new Uint8Array((await kv.get(manifest.active, "arrayBuffer")) as ArrayBuffer)
+    );
+    expect(stored.split("\n")).toEqual(["example.com", "other.net"]);
   });
 });

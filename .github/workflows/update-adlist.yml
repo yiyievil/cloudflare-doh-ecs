@@ -1,0 +1,43 @@
+name: Update adlist
+
+# 每天 UTC 02:30（北京时间 10:30）重建拦截列表，早于 Worker 的 03:17 UTC Cron，
+# 保证 Worker 拉取时 Release 上已经是当天的新版本。
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-adlist
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build aggregated list
+        run: node scripts/build-adlist.mjs dist/adlist.txt
+
+      - name: Publish to release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view adlist-latest >/dev/null 2>&1; then
+            gh release upload adlist-latest dist/adlist.txt --clobber
+          else
+            gh release create adlist-latest dist/adlist.txt \
+              --title "adlist-latest" \
+              --notes "自动化多源广告拦截列表（anti-AD + AWAvenue + hagezi Pro），每次运行覆盖。"
+          fi

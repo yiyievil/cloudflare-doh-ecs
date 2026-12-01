@@ -1,6 +1,7 @@
 // 广告/追踪域名拦截列表：复用国内域名规则的 KV + manifest 机制。
 // 数据形态为按字节序严格递增的 LF 分隔域名列表，查询用二分查找，
 // 避免"生成端哈希与运行端不一致"这类布隆过滤器故障模式，且支持白名单豁免。
+// 离线聚合脚本 scripts/build-adlist.mjs 与本文件共用同一套解析 / 剪枝语义。
 import { toArrayBuffer } from "./binary";
 import { binarySearchRegion, sha256Hex } from "./rules";
 import type { Env, RuleManifest } from "./types";
@@ -8,11 +9,11 @@ import type { Env, RuleManifest } from "./types";
 export const DEFAULT_ADBLOCK_LIST_URL = "https://anti-ad.net/domains.txt";
 export const ADLIST_MANIFEST_KEY = "adlist:active";
 export const ADLIST_ALLOWLIST_KEY = "adlist:allowlist";
-export const MAX_AD_BYTES = 8 * 1024 * 1024;
+export const MAX_AD_BYTES = 16 * 1024 * 1024;
 const MIN_AD_BYTES = 1;
 const AD_RECHECK_MS = 15 * 60 * 1000;
 const BOOTSTRAP_RETRY_MS = 60 * 1000;
-const BOOTSTRAP_TIMEOUT_MS = 10_000;
+const BOOTSTRAP_TIMEOUT_MS = 15_000;
 const VERSION_KEY_PREFIX = "adlist:data:";
 const encoder = new TextEncoder();
 
@@ -26,6 +27,7 @@ function hashFromVersionKey(version: string): string | null {
 export interface AdBlockData {
   version: string;
   data: Uint8Array;
+  buckets: Uint32Array;
   checkedAt: number;
 }
 
@@ -73,17 +75,193 @@ function normalizeDomain(value: string): string | null {
   return domain;
 }
 
-// 下载源的原始文本 → 规范化（去注释/大小写/重复，剥 BOM/CRLF）→ 字节序排序
+// hosts 文件里指向本机/广播地址的名字，不能当成拦截条目
+const HOSTS_SKIP_NAMES = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "local",
+  "broadcasthost",
+  "ip6-localhost",
+  "ip6-loopback",
+  "ip6-localnet",
+  "ip6-mcastprefix",
+  "ip6-allnodes",
+  "ip6-allrouters",
+  "ip6-allhosts"
+]);
+
+const SINK_TOKENS = new Set([
+  "0.0.0.0",
+  "127.0.0.1",
+  "::",
+  "::1",
+  "0:0:0:0:0:0:0:1",
+  "255.255.255.255"
+]);
+
+interface ParsedLine {
+  allow: boolean;
+  domains: string[];
+}
+
+function isIpToken(token: string): boolean {
+  if (SINK_TOKENS.has(token)) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(token)) return true;
+  return token.includes(":");
+}
+
+function stripWildcardPrefix(value: string): string {
+  return value.startsWith("*.") ? value.slice(2) : value;
+}
+
+// 单行解析：纯域名 / AdBlock（||domain^、||domain^$important）/ 例外（@@||domain^）/ Hosts
+// 返回 null 表示该行不产生任何可拦截条目。
+function parseListLine(raw: string): ParsedLine | null {
+  let line = raw.trim();
+  if (line.length === 0) return null;
+  if (line.startsWith("#") || line.startsWith("!")) return null;
+  const hash = line.indexOf("#");
+  if (hash >= 0) line = line.slice(0, hash).trim();
+  if (line.length === 0) return null;
+
+  let allow = false;
+  if (line.startsWith("@@")) {
+    allow = true;
+    line = line.slice(2).trim();
+    if (line.length === 0) return null;
+  }
+
+  // AdBlock/ABP：||domain^、||domain^$important、||domain^$third-party
+  if (line.startsWith("||")) {
+    const body = line.slice(2);
+    let end = body.length;
+    for (let i = 0; i < body.length; i += 1) {
+      const c = body.charCodeAt(i);
+      if (c === 0x5e || c === 0x24 || c === 0x2f || c === 0x7c) {
+        end = i;
+        break;
+      }
+    }
+    const domain = normalizeDomain(stripWildcardPrefix(body.slice(0, end)));
+    return domain === null ? null : { allow, domains: [domain] };
+  }
+
+  // 含空白：只认 hosts 形态（0.0.0.0 a.com b.com），其余一律丢弃
+  if (/\s/.test(line)) {
+    const parts = line.split(/\s+/);
+    const head = parts[0] ?? "";
+    if (!isIpToken(head)) return null;
+    const domains: string[] = [];
+    for (let i = 1; i < parts.length; i += 1) {
+      const token = stripWildcardPrefix(parts[i] ?? "");
+      if (token.length === 0 || HOSTS_SKIP_NAMES.has(token.toLowerCase())) continue;
+      const domain = normalizeDomain(token);
+      if (domain !== null) domains.push(domain);
+    }
+    return domains.length === 0 ? null : { allow, domains };
+  }
+
+  // 裸 IP 行不是域名
+  if (isIpToken(line)) return null;
+  // 注意：裸 "localhost" 仍按普通域名接受，与旧行为保持一致（查询侧单标签不查表）
+  const domain = normalizeDomain(stripWildcardPrefix(line));
+  return domain === null ? null : { allow, domains: [domain] };
+}
+
+// 下载源的原始文本 → 规范化（去注释/大小写/重复，剥 BOM/CRLF）→ 例外剔除 → 字节序排序
 export function normalizeDomainList(text: string): string[] {
   const stripped = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const seen = new Set<string>();
+  const blocked = new Set<string>();
+  const allowed = new Set<string>();
   for (const rawLine of stripped.split("\n")) {
-    const line = rawLine.trim();
-    if (line.length === 0 || line.startsWith("#") || line.startsWith("!")) continue;
-    const domain = normalizeDomain(line);
-    if (domain !== null) seen.add(domain);
+    const parsed = parseListLine(rawLine);
+    if (parsed === null) continue;
+    for (const domain of parsed.domains) {
+      if (parsed.allow) allowed.add(domain);
+      else blocked.add(domain);
+    }
   }
-  return [...seen].sort();
+  // 例外（@@ 规则 / 白名单源）优先于黑名单
+  for (const domain of allowed) blocked.delete(domain);
+  return [...blocked].sort();
+}
+
+// 父子域冗余剪枝：父域已在集合中时，其所有子域都是重复条目。
+// 拦截是后缀匹配，因此剪掉子域不改变命中结果，只压缩表体积与二分深度。
+export function pruneRedundantSubdomains(domains: readonly string[]): string[] {
+  const set = new Set(domains);
+  const kept: string[] = [];
+  for (const domain of set) {
+    let redundant = false;
+    let dot = domain.indexOf(".");
+    while (dot > 0) {
+      if (set.has(domain.slice(dot + 1))) {
+        redundant = true;
+        break;
+      }
+      dot = domain.indexOf(".", dot + 1);
+    }
+    if (!redundant) kept.push(domain);
+  }
+  return kept.sort();
+}
+
+function lineStartAt(data: Uint8Array, position: number): number {
+  let start = position;
+  while (start > 0 && data[start - 1] !== 10) start -= 1;
+  return start;
+}
+
+function lineEndAt(data: Uint8Array, start: number): number {
+  let end = start;
+  while (end < data.length && data[end] !== 10) end += 1;
+  return end;
+}
+
+// 首个「首字节 >= code」的行起点；列表按字节序严格递增，因此同首字节的行连续。
+function firstLineStartingAtOrAfter(data: Uint8Array, code: number): number {
+  let low = 0;
+  let high = data.length;
+  while (low < high) {
+    const middle = low + Math.floor((high - low) / 2);
+    const start = lineStartAt(data, middle);
+    if ((data[start] ?? 0) < code) {
+      const end = lineEndAt(data, start);
+      low = end < data.length ? end + 1 : data.length;
+    } else {
+      high = start;
+    }
+  }
+  return low;
+}
+
+// 合法域名首字节共 38 个：'-'、数字 0-9、'_'、字母 a-z（升序）。
+const FIRST_BYTE_CODES: readonly number[] = (() => {
+  const codes: number[] = [0x2d];
+  for (let i = 0; i < 10; i += 1) codes.push(0x30 + i);
+  codes.push(0x5f);
+  for (let i = 0; i < 26; i += 1) codes.push(0x61 + i);
+  return codes;
+})();
+
+// 首字节桶索引：长度 512，buckets[b*2] / buckets[b*2+1] 为「首字节 = b」的行区间。
+// 只对 38 个合法首字节做二分下界定位（38 × log n 次比较），冷启动不到 1 ms，
+// 查询时把整表二分缩成一个小桶内的二分；非法首字节的区间恒为空（start === end）。
+export function buildFirstByteBuckets(data: Uint8Array): Uint32Array {
+  const buckets = new Uint32Array(512);
+  if (data.length === 0) return buckets;
+  const starts: number[] = [];
+  for (const code of FIRST_BYTE_CODES) {
+    starts.push(firstLineStartingAtOrAfter(data, code));
+  }
+  for (let i = 0; i < FIRST_BYTE_CODES.length; i += 1) {
+    const code = FIRST_BYTE_CODES[i] ?? 0;
+    const start = starts[i] ?? 0;
+    const end = i + 1 < starts.length ? (starts[i + 1] ?? start) : data.length;
+    buckets[code * 2] = start;
+    buckets[code * 2 + 1] = Math.max(start, end);
+  }
+  return buckets;
 }
 
 function compareAdLines(
@@ -140,15 +318,25 @@ export function inspectAdData(data: Uint8Array): number {
   return count;
 }
 
-// 域名或其任意父后缀是否在列表中（与拦截列表"含子域"语义一致）
-function matchesSuffixInBytes(data: Uint8Array, qname: string): boolean {
+// 域名或其任意父后缀是否在列表中（与拦截列表"含子域"语义一致）。
+// 只在对应首字节桶内二分；单标签 TLD（com / cn / net）没有拦截意义，跳过。
+function matchesSuffixInBytes(block: AdBlockData, qname: string): boolean {
   const target = encoder.encode(qname);
+  const { data, buckets } = block;
   let start = 0;
   while (start < target.length) {
-    if (binarySearchRegion(data, 0, data.length, 0, target, start)) return true;
     let dot = start;
     while (dot < target.length && target[dot] !== 46) dot += 1;
-    if (dot >= target.length) break;
+    if (dot >= target.length) break; // 剩余即单标签 TLD，不再查表
+    const first = target[start] ?? 0;
+    const bucketStart = buckets[first * 2] ?? 0;
+    const bucketEnd = buckets[first * 2 + 1] ?? 0;
+    if (
+      bucketEnd > bucketStart &&
+      binarySearchRegion(data, bucketStart, bucketEnd, 0, target, start)
+    ) {
+      return true;
+    }
     start = dot + 1;
   }
   return false;
@@ -158,14 +346,16 @@ function matchesSuffixInBytes(data: Uint8Array, qname: string): boolean {
 // 否则任意后缀命中黑名单才拦截（与拦截列表"含子域"语义一致）。
 export function classifyDomain(lists: AdBlockLists, qname: string): DomainClass {
   const lower = qname.toLowerCase();
-  let start = 0;
-  while (start < lower.length) {
-    if (lists.allow.has(lower.slice(start))) return "allow";
-    const dot = lower.indexOf(".", start);
-    if (dot < 0) break;
-    start = dot + 1;
+  if (lists.allow.size > 0) {
+    let start = 0;
+    while (start < lower.length) {
+      if (lists.allow.has(lower.slice(start))) return "allow";
+      const dot = lower.indexOf(".", start);
+      if (dot < 0) break;
+      start = dot + 1;
+    }
   }
-  if (lists.block !== null && matchesSuffixInBytes(lists.block.data, lower)) {
+  if (lists.block !== null && matchesSuffixInBytes(lists.block, lower)) {
     return "block";
   }
   return "none";
@@ -220,7 +410,8 @@ async function loadAdVersion(
   if (expectedHash !== null && (await sha256Hex(buffer)) !== expectedHash) {
     return null;
   }
-  return { version, data: new Uint8Array(buffer), checkedAt: now };
+  const data = new Uint8Array(buffer);
+  return { version, data, buckets: buildFirstByteBuckets(data), checkedAt: now };
 }
 
 async function refreshLists(
@@ -285,9 +476,10 @@ export async function updateAdList(
   const timeout = setTimeout(() => controller.abort(), BOOTSTRAP_TIMEOUT_MS);
   let response: Response;
   try {
+    // GitHub Release 资产是 302 跳到 objects.githubusercontent.com，必须跟随重定向
     response = await fetcher(url, {
       method: "GET",
-      redirect: "manual",
+      redirect: "follow",
       signal: controller.signal,
       headers: { Accept: "text/plain" }
     });
@@ -295,6 +487,10 @@ export async function updateAdList(
     clearTimeout(timeout);
   }
   if (!response.ok) throw new Error("adlist_download_status");
+  // 跟随重定向后核对最终地址，防止被降级到 http 明文源
+  if (response.url !== "" && !response.url.startsWith("https://")) {
+    throw new Error("adlist_insecure_redirect");
+  }
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   if (contentType.includes("text/html")) throw new Error("adlist_download_html");
   const declaredLength = response.headers.get("content-length");
@@ -308,10 +504,10 @@ export async function updateAdList(
   const text = await response.text();
   if (text.length > MAX_AD_BYTES) throw new Error("adlist_download_too_large");
   const merged = new Set<string>(normalizeDomainList(text));
-  // 用户自定义补充拦截：并入后再统一排序（anti-AD 出于防误伤会豁免部分域名）
+  // 用户自定义补充拦截：并入后再统一剪枝排序（anti-AD 出于防误伤会豁免部分域名）
   parseDomainSet(env.ADBLOCK_EXTRA_BLOCKLIST ?? "", merged);
   if (merged.size === 0) throw new Error("adlist_empty");
-  const domains = [...merged].sort();
+  const domains = pruneRedundantSubdomains([...merged]);
   const data = encoder.encode(domains.join("\n"));
   inspectAdData(data);
   const buffer = toArrayBuffer(data);
@@ -360,10 +556,16 @@ export async function updateAdList(
     }
   }
   const allow = cachedLists?.allow ?? (await loadAllowlist(env));
+  const now = Date.now();
   cachedLists = {
-    block: { version, data, checkedAt: Date.now() },
+    block: {
+      version,
+      data,
+      buckets: buildFirstByteBuckets(data),
+      checkedAt: now
+    },
     allow,
-    checkedAt: Date.now()
+    checkedAt: now
   };
   return "updated";
 }
@@ -399,4 +601,3 @@ export function resetAdListCacheForTest(): void {
   bootstrapPromise = null;
   lastBootstrapFailureAt = 0;
 }
-
