@@ -8,7 +8,7 @@
 // 写入流程与 src/adlist.ts 的 commitAdList 完全一致（同一套 manifest 原子切换）：
 //   1. 读 adlist:active，版本号与字节数都对上就直接 unchanged 退出；
 //   2. 上传 adlist:data:<sha256>（原始二进制）；
-//   3. 回读校验字节数与 sha256 —— 完整性检查留在 CI，不烧 Worker CPU；
+//   3. 回读校验字节数与 sha256，KV 最终一致导致的短暂 404/5xx 按阶梯退避重试 —— 完整性检查留在 CI，不烧 Worker CPU；
 //   4. 写 manifest，完成原子切换；
 //   5. 清理被挤出窗口的旧版本，失败只告警。
 //
@@ -29,6 +29,9 @@ const API_BASE = "https://api.cloudflare.com/client/v4";
 const DATA_KEY_PREFIX = "adlist:data:";
 const MANIFEST_KEY = "adlist:active";
 const REQUEST_TIMEOUT_MS = 60_000;
+// Cloudflare KV 是最终一致：PUT 成功后 GET 偶发短暂 404。回读校验按阶梯退避重试。
+const READBACK_ATTEMPTS = 6;
+const READBACK_BACKOFF_MS = [2000, 4000, 6000, 8000, 10000];
 
 function fail(message) {
   console.error(`[kv] ${message}`);
@@ -84,16 +87,28 @@ async function describeFailure(response) {
   return `HTTP ${response.status}${detail === "" ? "" : ` — ${detail}`}`;
 }
 
-// 读原始值；404 返回 null（首次写入时 manifest 就是 404）
-async function kvGet(key) {
+// 底层 GET：把状态与正文分开返回，便于回读校验区分「暂未就绪」与「内容已损坏」。
+async function kvGetRaw(key) {
   const response = await fetch(valuesUrl(key), {
     method: "GET",
     headers: { authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
-  if (response.status === 404) return null;
-  if (!response.ok) fail(`读取 ${key} 失败：${await describeFailure(response)}`);
-  return new Uint8Array(await response.arrayBuffer());
+  if (response.status === 404) return { status: 404, bytes: null };
+  if (!response.ok) {
+    return { status: response.status, bytes: null, detail: await describeFailure(response) };
+  }
+  return { status: 200, bytes: new Uint8Array(await response.arrayBuffer()) };
+}
+
+// 读原始值；404 返回 null（首次写入时 manifest 就是 404）
+async function kvGet(key) {
+  const result = await kvGetRaw(key);
+  if (result.status === 404) return null;
+  if (result.status !== 200 || result.bytes === null) {
+    fail(`读取 ${key} 失败：${result.detail ?? `HTTP ${result.status}`}`);
+  }
+  return result.bytes;
 }
 
 async function kvPut(key, body, contentType) {
@@ -116,7 +131,48 @@ async function kvDelete(key) {
     headers: { authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
-  if (!response.ok) throw new Error(await describeFailure(response));
+  if (!response.ok) throw new Error(`删除 ${key} 失败：${await describeFailure(response)}`);
+}
+
+// 回读校验专用：404 / 5xx / 网络错误视为最终一致性暂态，按阶梯退避重试；
+// 200 之后交给调用方校验字节数与 sha256，内容损坏不会被重试掩盖。
+async function readBackWithRetry(key) {
+  let lastReason = "";
+  for (let attempt = 1; attempt <= READBACK_ATTEMPTS; attempt += 1) {
+    let result;
+    try {
+      result = await kvGetRaw(key);
+    } catch (error) {
+      // 瞬时网络错误（含超时）按暂态处理。
+      lastReason = error instanceof Error ? error.message : String(error);
+      if (attempt < READBACK_ATTEMPTS) {
+        const waitMs = READBACK_BACKOFF_MS[attempt - 1] ?? 10_000;
+        console.log(
+          `[kv] 回读暂未就绪，${waitMs / 1000}s 后重试 (${attempt + 1}/${READBACK_ATTEMPTS})...`
+        );
+        await new Promise((done) => setTimeout(done, waitMs));
+        continue;
+      }
+      break;
+    }
+
+    if (result.status === 200 && result.bytes !== null) return result.bytes;
+    if (result.status !== 404 && result.status < 500) {
+      // 4xx（非 404）是明确的请求/权限错误，重试没有意义。
+      fail(`回读 ${key} 失败：${result.detail ?? `HTTP ${result.status}`}`);
+    }
+    lastReason = result.status === 404
+      ? "读到空值（404）"
+      : result.detail ?? `HTTP ${result.status}`;
+    if (attempt < READBACK_ATTEMPTS) {
+      const waitMs = READBACK_BACKOFF_MS[attempt - 1] ?? 10_000;
+      console.log(
+        `[kv] 回读暂未就绪，${waitMs / 1000}s 后重试 (${attempt + 1}/${READBACK_ATTEMPTS})...`
+      );
+      await new Promise((done) => setTimeout(done, waitMs));
+    }
+  }
+  fail(`回读 ${key} 失败：${lastReason}`);
 }
 
 function sha256Hex(bytes) {
@@ -160,8 +216,7 @@ async function main() {
   console.log(`[kv] 已上传 ${version}`);
 
   // 回读校验：完整性这件事放在 CI，Worker 冷启动才能不做 sha256
-  const readback = await kvGet(version);
-  if (readback === null) fail(`回读 ${version} 失败：读到空值`);
+  const readback = await readBackWithRetry(version);
   if (readback.byteLength !== buffer.byteLength) {
     fail(`回读字节数不符：期望 ${buffer.byteLength}，实际 ${readback.byteLength}`);
   }
