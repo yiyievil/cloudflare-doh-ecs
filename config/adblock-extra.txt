@@ -35,3 +35,30 @@ cpro.baidu.com
 # --- B. 友盟设备标识（UMENG_APPKEY + libumeng-spy.so）---
 umeng.com
 umengcloud.com
+
+# ---------------------------------------------------------------------------
+# 懂球帝 com.dongqiudi.news v8.7.7 精准广告端点补充（2026-12-02）
+# 口径：仅追加经筛选的高确定性广告/监测端点；不加入字节/阿里高误杀域与
+#       apimg.qunliao.info。业务父域在 adblock-allowlist.txt 中放行。
+# ---------------------------------------------------------------------------
+
+# --- 快手广告 SDK（ksad_idc.json 实证）---
+open.e.kuaishou.com
+open.e.kuaishou.cn
+api.e.kuaishou.com
+api.e.kuaishou.cn
+ulog-sdk.gifshow.com
+ulog-sdk.ksapisrv.com
+w1.kskwai.com
+w2.kskwai.com
+w1.gskwai.com
+w2.gskwai.com
+zt.gifshow.com
+api.kuaishouzt.com
+api.kwaizt.com
+
+# --- 数盟广告/指纹（cn.shuzilm.config.json 实证）---
+api.shuzilm.cn
+
+# --- 懂球帝自有广告曝光/点击监测独立子域 ---
+dab.dongqiudi.com

@@ -1,5 +1,6 @@
-# 白名单（可选）：这些域名会在构建时从黑名单里剔除，父域被拉黑时也优先放行。
-# 每行一个域名，支持 # 注释。命中的是「该域名及其所有子域」。
+# 白名单（可选）：构建期从黑名单精确剔除这些域名；如需覆盖父域及全部子域，
+# 请配置 Worker 运行时白名单（ADBLOCK_ALLOWLIST 或 KV adlist:allowlist）。
+# 每行一个域名，支持 # 注释。
 # 例：
 #   example.com
 #   cdn.example.org
@@ -8,7 +9,7 @@
 # 直播吧 android.zhibo8 v7.3.3 防误伤白名单（2026-12-02）
 # 原因：这些父域同时承载 App 正文 / 图片 / 比分 API / 视频源，
 #       若被三源或追加黑名单命中会导致空内容、图片裂图、直播间失效。
-# 说明：命中规则为「域名及全部子域」。仅放行业务域，广告端点用更精确的子域
+# 说明：此处为构建期精确剔除。仅放行业务域，广告端点用更精确的子域
 #       在 adblock-extra.txt 中单独屏蔽（如 gdt.qq.com，不影响 qq.com）。
 # ---------------------------------------------------------------------------
 zhibo8.cc
@@ -16,3 +17,8 @@ zhibo8.com
 qiumibao.com
 duoduocdn.com
 tlivesource.com
+
+# 懂球帝 com.dongqiudi.news v8.7.7 业务父域（构建期精确剔除）
+dongqiudi.com
+dongqiudi.cn
+aisportsapp.com
