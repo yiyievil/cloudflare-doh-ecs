@@ -3,3 +3,35 @@
 # 例：
 #   ads.example.com
 #   ||tracker.example.net^
+#
+# ---------------------------------------------------------------------------
+# 直播吧 android.zhibo8 v7.3.3 专用广告端点补充（2026-12-02 静态逆向提取）
+# 说明：三源（anti-AD / AWAvenue / hagezi Pro）已覆盖绝大多数；以下为本项目
+#       实测 APK 内嵌 / SDK 特征域名，用于补齐三源可能豁免或漏掉的项。
+# 证据：JADX 静态分析 + 内嵌 gdt_plugin/gdtadv2.jar DEX 字符串 + native so 导出表。
+# 分级：A = APK 内明文/内嵌插件实证；B = 广告 SDK 专用端点。
+# 口径：只保留高确定性广告端点；已剔除抖音/头条/西瓜视频与淘宝业务通用域，
+#       避免误伤正常业务与图片 CDN。
+# 注意：直播吧自有域名（qiumibao.com / duoduocdn.com / zhibo8.cc 等）承载正文，
+#       已在 adblock-allowlist.txt 中放行，切勿把整个父域加入此黑名单。
+# ---------------------------------------------------------------------------
+
+# --- A. 内嵌广点通 GDT 插件（assets/gdt_plugin/gdtadv2.jar）实证 ---
+gdt.qq.com
+sdk.e.qq.com
+union.eff.qq.com
+
+# --- B. 穿山甲 / Pangle（com.bytedance.sdk.openadsdk + libpanglearmor.so）---
+api-access.pangolin-sdk-toutiao.com
+
+# --- B. 阿里 Tanx（com.alimm.tanx.core.* + libtanx.so）---
+tanx.com
+atanx.alicdn.com
+
+# --- B. 百度广告联盟（sdk_baidu + libCtaApiLib.so）---
+pos.baidu.com
+cpro.baidu.com
+
+# --- B. 友盟设备标识（UMENG_APPKEY + libumeng-spy.so）---
+umeng.com
+umengcloud.com
