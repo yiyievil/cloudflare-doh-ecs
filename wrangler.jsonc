@@ -18,6 +18,7 @@
     "GLOBAL_FALLBACK_DOH_URL": "https://cloudflare-dns.com/dns-query",
     "ECH_GLOBAL_HTTPS": "true",
     "ADBLOCK_ENABLED": "true",
+    "ADBLOCK_ALLOWLIST": "wxs.qq.com wxsnsdy.tc.qq.com",
     "ADBLOCK_LIST_URL": "https://github.com/yiyievil/cloudflare-doh-ecs/releases/download/adlist-latest/adlist.txt",
     "ADBLOCK_PREBUILT": "true",
     "ADBLOCK_SYNC_MODE": "external",

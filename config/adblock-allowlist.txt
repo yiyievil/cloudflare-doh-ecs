@@ -22,3 +22,14 @@ tlivesource.com
 dongqiudi.com
 dongqiudi.cn
 aisportsapp.com
+
+# ---------------------------------------------------------------------------
+# 微信 com.tencent.mm 8.0.80 朋友圈视频误伤修复（2026-12-04）
+# 说明：以下为构建期精确剔除；wrangler.jsonc 的 ADBLOCK_ALLOWLIST 进一步对
+#       wxs.qq.com / wxsnsdy.tc.qq.com 做父域及全子域放行，防止三源未来新增子域误伤。
+# ---------------------------------------------------------------------------
+wxs.qq.com
+wxsnsdy.wxs.qq.com
+wxsnsdythumb.wxs.qq.com
+wxsnsdysvp.wxs.qq.com
+wxsnsdy.tc.qq.com
