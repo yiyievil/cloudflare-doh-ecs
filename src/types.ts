@@ -8,6 +8,8 @@ export interface Env {
   DOMESTIC_ECS_FALLBACK?: string;
   GLOBAL_DOH_URL?: string;
   GLOBAL_FALLBACK_DOH_URL?: string;
+  // 开启时 SVCB/HTTPS 查询强制走 global 上游，保留完整 ECH 参数。
+  ECH_GLOBAL_HTTPS?: string;
   ADBLOCK_ENABLED?: string;
   ADBLOCK_LIST_URL?: string;
   ADBLOCK_EXTRA_BLOCKLIST?: string;
@@ -28,6 +30,14 @@ export interface RuleManifest {
   sha256: string;
   size: number;
   updatedAt: string;
+  // 可选：区域边界缓存。旧 manifest 没有该字段也能正常加载（回退全量扫描）。
+  index?: {
+    plainStart: number;
+    plainEnd: number;
+    fullStart: number;
+    fullEnd: number;
+    regexpStart: number;
+  };
 }
 
 // 只依赖 waitUntil，测试可直接传最小实现。

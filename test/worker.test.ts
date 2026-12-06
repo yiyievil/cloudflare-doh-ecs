@@ -1009,6 +1009,109 @@ describe("ECS subnet selection", () => {
   });
 });
 
+describe("ECH routing, singleflight and error boundary", () => {
+  beforeEach(() => {
+    resetRuleCacheForTest();
+    resetAdListCacheForTest();
+    resetDnsCacheForTest();
+    resetStatsForTest();
+    vi.restoreAllMocks();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+
+  function captureDestinations(): string[] {
+    const destinations: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        destinations.push(String(input));
+        const body = new Uint8Array(init?.body as ArrayBuffer);
+        return new Response(toArrayBuffer(makeResponseFromQuery(body)), {
+          headers: { "content-type": "application/dns-message" }
+        });
+      })
+    );
+    return destinations;
+  }
+
+  it("routes SVCB/HTTPS to global by default and falls back when disabled", async () => {
+    const { env } = await envWithRules();
+    const destinations = captureDestinations();
+
+    await postDnsQuery(env, "www.qq.com", 65, {});
+    await postDnsQuery(env, "www.qq.com", 64, {});
+    await postDnsQuery(env, "www.qq.com", 1, {});
+    expect(destinations).toEqual([
+      "https://dns.google/dns-query",
+      "https://dns.google/dns-query",
+      "https://dns.alidns.com/dns-query"
+    ]);
+
+    const disabled = await envWithRules(undefined, {
+      overrides: { ECH_GLOBAL_HTTPS: "false" }
+    });
+    resetDnsCacheForTest(); // 避免复用上一段 global 应答的缓存键
+    destinations.length = 0;
+    await postDnsQuery(disabled.env, "www.qq.com", 65, {});
+    expect(destinations).toEqual(["https://dns.alidns.com/dns-query"]);
+  });
+
+  it("keeps adblock ahead of ECH routing", async () => {
+    const { env } = await envWithRules();
+    const destinations = captureDestinations();
+    const response = await postDnsQuery(env, "doubleclick.net", 65, {});
+    expect(destinations).toEqual([]);
+    expect(readU16(new Uint8Array(await response.arrayBuffer()), 2) & 0xf).toBe(3);
+  });
+
+  it("singleflights concurrent queries and restores each transaction id", async () => {
+    const { env } = await envWithRules();
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+        calls += 1;
+        await new Promise((done) => setTimeout(done, 80));
+        const body = new Uint8Array(init?.body as ArrayBuffer);
+        return new Response(toArrayBuffer(makeResponseFromQuery(body)), {
+          headers: { "content-type": "application/dns-message" }
+        });
+      })
+    );
+    const ids = [0x1111, 0x2222, 0x3333];
+    const responses = await Promise.all(
+      ids.map((id) =>
+        postDnsQuery(
+          env,
+          "www.qq.com",
+          1,
+          {},
+          undefined,
+          makeQuery("www.qq.com", 1, { id })
+        )
+      )
+    );
+    expect(calls).toBe(1);
+    for (let i = 0; i < ids.length; i += 1) {
+      const body = new Uint8Array(await (responses[i] as Response).arrayBuffer());
+      expect(readU16(body, 0)).toBe(ids[i]);
+    }
+  });
+
+  it("returns 500 instead of rejecting on unexpected request errors", async () => {
+    const env = {
+      RULES_KV: new MemoryKv().asBinding(),
+      get DOH_PATH(): string {
+        throw new Error("boom");
+      }
+    } as unknown as Parameters<typeof handleRequest>[1];
+    const response = await handleRequest(new Request("https://worker.example/doh"), env);
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(console.warn).toHaveBeenCalledWith("doh_unhandled_error");
+  });
+});
+
 describe("cron scheduling", () => {
   beforeEach(() => {
     resetRuleCacheForTest();

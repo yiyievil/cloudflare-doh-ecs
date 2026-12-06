@@ -14,7 +14,8 @@ describe("worker configuration", () => {
       globalUrls: [
         "https://dns.google/dns-query",
         "https://cloudflare-dns.com/dns-query"
-      ]
+      ],
+      echGlobalHttps: true
     });
     expect(
       readConfig({
@@ -41,6 +42,7 @@ describe("worker configuration", () => {
     { GLOBAL_DOH_URL: "https://[::1]/dns-query" },
     { GLOBAL_DOH_URL: "https://example.com/dns-query?target=x" },
     { DOMESTIC_FALLBACK_DOH_URL: "https://127.0.0.1/dns-query" },
+    { ECH_GLOBAL_HTTPS: "maybe" },
     { ADBLOCK_ENABLED: "maybe" },
     { ADBLOCK_RESPONSE: "drop-packets" },
     { ADBLOCK_LIST_URL: "http://anti-ad.net/domains.txt" }
@@ -82,6 +84,17 @@ describe("worker configuration", () => {
     expect(() => readConfig({ ...base(), DOMESTIC_ECS_FALLBACK: value })).toThrow(
       "invalid_domestic_ecs_fallback"
     );
+  });
+
+  it.each([
+    ["true", true],
+    ["1", true],
+    ["ON", true],
+    ["false", false],
+    ["0", false],
+    ["off", false]
+  ])("parses ECH_GLOBAL_HTTPS=%s as %s", (value, expected) => {
+    expect(readConfig({ ...base(), ECH_GLOBAL_HTTPS: value }).echGlobalHttps).toBe(expected);
   });
 
   it("parses ad blocking options", () => {

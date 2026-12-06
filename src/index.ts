@@ -46,7 +46,7 @@ const BLOCKED_CACHE_TTL = 300;
 // 过期后仍可立即应答的窗口；应答同时后台刷新（stale-while-revalidate）
 const STALE_WINDOW_MS = 30 * 60 * 1000;
 // 主路上游超过该时长未应答即启动备路对冲，先到先用
-const HEDGE_DELAY_MS = 250;
+const HEDGE_DELAY_MS = 150;
 
 // 内存级 DNS 响应缓存，减少重复上游查询
 const DNS_CACHE_MAX_SIZE = 4096;
@@ -60,6 +60,13 @@ interface DnsCacheEntry {
 }
 const dnsCache = new Map<string, DnsCacheEntry>();
 const refreshInflight = new Set<string>();
+interface DnsFetchOutcome {
+  body: Uint8Array;
+  maxAge: number;
+}
+
+// 同一 cacheKey 的并发回源只打一次上游；App 启动瞬间的重复查询直接复用结果。
+const inflightQueries = new Map<string, Promise<DnsFetchOutcome | null>>();
 
 // 需强制走国内 DNS 的域名（国内可访问性更好），避免被分流到国外上游
 const FORCE_DOMESTIC_SUFFIXES = [
@@ -139,6 +146,7 @@ function dnsCacheSet(
 function resetDnsCacheForTest(): void {
   dnsCache.clear();
   refreshInflight.clear();
+  inflightQueries.clear();
 }
 
 class UpstreamFailure extends Error {
@@ -419,7 +427,15 @@ function buildBlockedBody(
   return buildNxdomainWithSoa(query, question);
 }
 
-async function determineDomestic(env: Env, parsed: DnsMessageInfo): Promise<boolean> {
+async function determineDomestic(
+  env: Env,
+  config: WorkerConfig,
+  parsed: DnsMessageInfo
+): Promise<boolean> {
+  // SVCB/HTTPS 走 global 上游以保留完整 ECH 参数；此时跳过国内表查询。
+  if (config.echGlobalHttps && (parsed.question.type === 64 || parsed.question.type === 65)) {
+    return false;
+  }
   const ruleName = parsed.question.name.ruleName;
   if (ruleName === null) return false;
   if (isForcedDomestic(ruleName)) return true;
@@ -459,7 +475,7 @@ function kickStaleRefresh(
   refreshInflight.add(cacheKey);
   const task = (async () => {
     try {
-      // 复用主路已选定的分组与有效子网，避免后台刷新写入不同视角的结果。
+      // 复用主路已按 config 选定（含 ECH 路由）的分组与有效子网，避免后台刷新重新查规则表。
       // 先让出若干微任务，确保 stale 应答先交还调用方，后台刷新不占用主路时间。
       for (let i = 0; i < 4; i += 1) await Promise.resolve();
       const forwardedQuery = rewriteEcs(originalQuery, parsed, subnet);
@@ -505,6 +521,44 @@ function clampTtl(ttl: number): number {
   return ttl;
 }
 
+// 一次回源的完整后处理：上游应答 → CNAME/HTTPS 链拦截 → 写缓存。
+// 相同 cacheKey 的并发请求共享这个 Promise，只替换各自的 DNS 事务 ID。
+async function resolveAndCache(
+  cacheKey: string,
+  env: Env,
+  config: WorkerConfig,
+  originalQuery: Uint8Array,
+  parsed: DnsMessageInfo,
+  forwardedQuery: Uint8Array,
+  adLists: AdBlockLists | null,
+  adVersion: string | null,
+  domestic: boolean
+): Promise<DnsFetchOutcome | null> {
+  const group = domestic ? "domestic" : "global";
+  const result = await resolveFromUpstreams(
+    group,
+    domestic ? config.domesticUrls : config.globalUrls,
+    forwardedQuery,
+    parsed
+  );
+  if (result === null) return null;
+  recordUpstreamLatency(result.elapsedMs);
+
+  if (adLists !== null) {
+    const chainBlocked = firstBlockedCname(adLists, result.info, result.body);
+    if (chainBlocked !== null) {
+      recordBlocked(chainBlocked);
+      const blockedBody = buildBlockedBody(originalQuery, config, parsed.question);
+      dnsCacheSet(cacheKey, blockedBody, BLOCKED_CACHE_TTL, adVersion);
+      return { body: blockedBody, maxAge: BLOCKED_CACHE_TTL };
+    }
+  }
+
+  const ttl = clampTtl(minAnswerTtl(result.info) ?? CACHE_DEFAULT_TTL);
+  dnsCacheSet(cacheKey, result.body, ttl, adVersion);
+  return { body: result.body, maxAge: ttl };
+}
+
 async function handleDns(
   request: Request,
   env: Env,
@@ -538,7 +592,7 @@ async function handleDns(
   }
   const adVersion = adLists?.block?.version ?? null;
 
-  const domestic = await determineDomestic(env, parsed);
+  const domestic = await determineDomestic(env, config, parsed);
   // 测试环境或直接 fetch 构造的请求可能没有 Cloudflare 的 cf 元数据。
   const country = (request.cf as { country?: string } | undefined)?.country;
 
@@ -578,6 +632,11 @@ async function handleDns(
   if (entry !== undefined) {
     if (now <= entry.expiresAt) {
       recordCacheHit();
+      // 命中即刷新活跃序，避免热点域名被 FIFO 误逐（Map 的 delete+set 移到尾部）。
+      if (cacheKey !== "") {
+        dnsCache.delete(cacheKey);
+        dnsCache.set(cacheKey, entry);
+      }
       return dnsResponse(withTransactionId(entry.body, originalQuery), 200, entry.maxAge);
     }
     if (now <= entry.staleUntil) {
@@ -609,36 +668,36 @@ async function handleDns(
     return dnsResponse(buildDnsError(originalQuery, 2, parsed.question));
   }
 
-  const group = domestic ? "domestic" : "global";
-  const result = await resolveFromUpstreams(
-    group,
-    domestic ? config.domesticUrls : config.globalUrls,
-    forwardedQuery,
-    parsed
-  );
-  if (result === null) {
-    return dnsResponse(buildDnsError(originalQuery, 2, parsed.question));
+  let shared = cacheKey === "" ? undefined : inflightQueries.get(cacheKey);
+  if (shared === undefined) {
+    shared = resolveAndCache(
+      cacheKey,
+      env,
+      config,
+      originalQuery,
+      parsed,
+      forwardedQuery,
+      adLists,
+      adVersion,
+      domestic
+    );
+    if (cacheKey !== "") inflightQueries.set(cacheKey, shared);
   }
-  recordUpstreamLatency(result.elapsedMs);
-
-  if (adLists !== null) {
-    const chainBlocked = firstBlockedCname(adLists, result.info, result.body);
-    if (chainBlocked !== null) {
-      recordBlocked(chainBlocked);
-      // 拦截结论入缓存：伪装域名会以固定 CNAME / HTTPS 指向被拉黑目标，
-      // 不缓存就要为每次查询付一次上游 RTT
-      const blockedBody = buildBlockedBody(originalQuery, config, parsed.question);
-      dnsCacheSet(cacheKey, blockedBody, BLOCKED_CACHE_TTL, adVersion);
-      return dnsResponse(blockedBody, 200, BLOCKED_CACHE_TTL);
+  let outcome: DnsFetchOutcome | null;
+  try {
+    outcome = await shared;
+  } finally {
+    if (cacheKey !== "" && inflightQueries.get(cacheKey) === shared) {
+      inflightQueries.delete(cacheKey);
     }
   }
-
-  const ttl = clampTtl(minAnswerTtl(result.info) ?? CACHE_DEFAULT_TTL);
-  dnsCacheSet(cacheKey, result.body, ttl, adVersion);
-  return dnsResponse(result.body, 200, ttl);
+  if (outcome === null) {
+    return dnsResponse(buildDnsError(originalQuery, 2, parsed.question));
+  }
+  return dnsResponse(withTransactionId(outcome.body, originalQuery), 200, outcome.maxAge);
 }
 
-export async function handleRequest(request: Request, env: Env, ctx?: WaitUntil): Promise<Response> {
+async function handleRequestInner(request: Request, env: Env, ctx?: WaitUntil): Promise<Response> {
   const url = new URL(request.url);
   if (url.pathname === "/stats") {
     return handleStatsRequest(request, env);
@@ -671,6 +730,17 @@ export async function handleRequest(request: Request, env: Env, ctx?: WaitUntil)
   const response = await handleDns(request, env, config, ctx);
   maybeFlushStats(env, ctx);
   return response;
+}
+
+// 最外层兜底：客户端切网中途断连等异常不应变成 Worker 未捕获异常（1101）。
+// 告警不记录域名、IP 或 URL，避免把用户数据带进日志。
+export async function handleRequest(request: Request, env: Env, ctx?: WaitUntil): Promise<Response> {
+  try {
+    return await handleRequestInner(request, env, ctx);
+  } catch {
+    console.warn("doh_unhandled_error");
+    return emptyResponse(500);
+  }
 }
 
 export async function runScheduledTasks(env: Env): Promise<void> {

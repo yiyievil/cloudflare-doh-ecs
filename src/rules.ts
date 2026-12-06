@@ -20,6 +20,8 @@ export interface LoadedRules {
   version: string;
   data: Uint8Array;
   index: RuleIndex;
+  // plain 区域按首字节分桶，查询时只在对应桶内二分。
+  plainBuckets: Uint32Array;
   checkedAt: number;
 }
 
@@ -189,6 +191,59 @@ function nextLineAt(data: Uint8Array, regionEnd: number, logicalEnd: number): nu
   return next;
 }
 
+// 合法域名首字节共 38 个：'-'、数字 0-9、'_'、字母 a-z（升序）。
+const FIRST_BYTE_CODES: readonly number[] = (() => {
+  const codes: number[] = [0x2d];
+  for (let i = 0; i < 10; i += 1) codes.push(0x30 + i);
+  codes.push(0x5f);
+  for (let i = 0; i < 26; i += 1) codes.push(0x61 + i);
+  return codes;
+})();
+
+// plain 区域内首个「首字节 >= code」的行起点；列表严格有序，同首字节的行连续。
+function firstLineStartingAtOrAfter(
+  data: Uint8Array,
+  regionStart: number,
+  regionEnd: number,
+  code: number
+): number {
+  let low = regionStart;
+  let high = regionEnd;
+  while (low < high) {
+    const middle = low + Math.floor((high - low) / 2);
+    const start = lineStartAt(data, regionStart, middle);
+    if ((data[start] ?? 0) < code) {
+      const end = lineEndAt(data, regionEnd, start);
+      const next = nextLineAt(data, regionEnd, end);
+      low = next > start ? next : regionEnd;
+    } else {
+      high = start;
+    }
+  }
+  return low;
+}
+
+// plain 区域首字节桶：buckets[b*2] / buckets[b*2+1] 为「首字节 = b」的行区间。
+// 只对 38 个合法首字节做二分下界定位，冷启动 < 0.1 ms；非法首字节区间恒为空。
+export function buildRuleFirstByteBuckets(data: Uint8Array, index: RuleIndex): Uint32Array {
+  const buckets = new Uint32Array(512);
+  const regionStart = index.plainStart;
+  const regionEnd = index.plainEnd;
+  if (regionEnd <= regionStart) return buckets;
+  const starts: number[] = [];
+  for (const code of FIRST_BYTE_CODES) {
+    starts.push(firstLineStartingAtOrAfter(data, regionStart, regionEnd, code));
+  }
+  for (let i = 0; i < FIRST_BYTE_CODES.length; i += 1) {
+    const code = FIRST_BYTE_CODES[i] ?? 0;
+    const start = starts[i] ?? regionEnd;
+    const end = i + 1 < starts.length ? (starts[i + 1] ?? start) : regionEnd;
+    buckets[code * 2] = start;
+    buckets[code * 2 + 1] = Math.max(start, end);
+  }
+  return buckets;
+}
+
 function compareLineWithTarget(
   data: Uint8Array,
   lineStart: number,
@@ -246,11 +301,12 @@ export function binarySearchRegion(
 }
 
 export function isDomesticDomain(
-  rules: Pick<LoadedRules, "data" | "index">,
+  rules: Pick<LoadedRules, "data" | "index"> & { plainBuckets?: Uint32Array },
   qname: string
 ): boolean {
   const target = encoder.encode(qname);
   const { data, index } = rules;
+  const plainBuckets = rules.plainBuckets ?? buildRuleFirstByteBuckets(data, index);
   if (
     binarySearchRegion(
       data,
@@ -266,21 +322,19 @@ export function isDomesticDomain(
 
   let suffixStart = 0;
   while (suffixStart < target.length) {
+    let dot = suffixStart;
+    while (dot < target.length && target[dot] !== 46) dot += 1;
+    // 剩余部分是单标签 TLD（如 com / cn），没有查询意义。
+    if (dot >= target.length) break;
+    const first = target[suffixStart] ?? 0;
+    const bucketStart = plainBuckets[first * 2] ?? 0;
+    const bucketEnd = plainBuckets[first * 2 + 1] ?? 0;
     if (
-      binarySearchRegion(
-        data,
-        index.plainStart,
-        index.plainEnd,
-        0,
-        target,
-        suffixStart
-      )
+      bucketEnd > bucketStart &&
+      binarySearchRegion(data, bucketStart, bucketEnd, 0, target, suffixStart)
     ) {
       return true;
     }
-    let dot = suffixStart;
-    while (dot < target.length && target[dot] !== 46) dot += 1;
-    if (dot >= target.length) break;
     suffixStart = dot + 1;
   }
   return false;
@@ -309,11 +363,37 @@ async function readManifest(env: Env): Promise<RuleManifest | null> {
   return manifest;
 }
 
+// manifest 携带的 index 只作加速缓存：边界不合法时退回全量扫描，不让坏元数据阻断加载。
+function indexFromManifest(value: RuleManifest["index"], length: number): RuleIndex | null {
+  if (value === undefined) return null;
+  const { plainStart, plainEnd, fullStart, fullEnd, regexpStart } = value;
+  if (
+    !Number.isInteger(plainStart) ||
+    !Number.isInteger(plainEnd) ||
+    !Number.isInteger(fullStart) ||
+    !Number.isInteger(fullEnd) ||
+    !Number.isInteger(regexpStart)
+  ) {
+    return null;
+  }
+  if (
+    !(0 <= plainStart && plainStart <= plainEnd) ||
+    plainEnd > fullStart ||
+    fullStart > fullEnd ||
+    fullEnd > regexpStart ||
+    regexpStart > length
+  ) {
+    return null;
+  }
+  return { plainStart, plainEnd, fullStart, fullEnd, regexpStart };
+}
+
 async function loadVersion(
   env: Env,
   version: string,
   expectedSize: number | null,
-  now: number
+  now: number,
+  manifestIndex?: RuleManifest["index"]
 ): Promise<LoadedRules | null> {
   const buffer = await env.RULES_KV.get(version, "arrayBuffer");
   if (buffer === null || (expectedSize !== null && buffer.byteLength !== expectedSize)) {
@@ -321,8 +401,14 @@ async function loadVersion(
   }
   try {
     const data = new Uint8Array(buffer);
-    const index = inspectRuleData(data);
-    return { version, data, index, checkedAt: now };
+    const index = indexFromManifest(manifestIndex, data.length) ?? inspectRuleData(data);
+    return {
+      version,
+      data,
+      index,
+      plainBuckets: buildRuleFirstByteBuckets(data, index),
+      checkedAt: now
+    };
   } catch {
     return null;
   }
@@ -342,7 +428,8 @@ async function refreshRules(env: Env, now: number, force: boolean): Promise<Load
       cachedRules.checkedAt = now;
       return cachedRules;
     }
-    const active = await loadVersion(env, manifest.active, manifest.size, now);
+    // index 只描述 active 版本；previous 必须回退全量扫描，不能复用 active 的边界。
+    const active = await loadVersion(env, manifest.active, manifest.size, now, manifest.index);
     if (active !== null) {
       cachedRules = active;
       return active;
@@ -396,7 +483,7 @@ export async function updateRules(
 
   const buffer = await response.arrayBuffer();
   const data = new Uint8Array(buffer);
-  inspectRuleData(data);
+  const index = inspectRuleData(data);
   const sha256 = await sha256Hex(buffer);
   const version = `rules:data:${sha256}`;
   const oldManifest = await readManifest(env);
@@ -405,6 +492,13 @@ export async function updateRules(
     oldManifest.active === version &&
     oldManifest.size === buffer.byteLength
   ) {
+    // 内容未变但旧 manifest 缺 index：补写一次，后续冷启动即可跳过全量扫描。
+    if (indexFromManifest(oldManifest.index, buffer.byteLength) === null) {
+      await env.RULES_KV.put(
+        ACTIVE_MANIFEST_KEY,
+        JSON.stringify({ ...oldManifest, index })
+      );
+    }
     return "unchanged";
   }
 
@@ -429,7 +523,8 @@ export async function updateRules(
     previous,
     sha256,
     size: buffer.byteLength,
-    updatedAt: new Date().toISOString()
+    updatedAt: new Date().toISOString(),
+    index
   };
   await env.RULES_KV.put(ACTIVE_MANIFEST_KEY, JSON.stringify(manifest));
 
@@ -444,7 +539,8 @@ export async function updateRules(
   cachedRules = {
     version,
     data,
-    index: inspectRuleData(data),
+    index,
+    plainBuckets: buildRuleFirstByteBuckets(data, index),
     checkedAt: Date.now()
   };
   return "updated";

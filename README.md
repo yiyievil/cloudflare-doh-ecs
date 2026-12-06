@@ -19,7 +19,9 @@
 - 广告/追踪域名拦截：CI 离线聚合 [anti-AD](https://anti-ad.net/) + [AWAvenue](https://github.com/TG-Twilight/AWAvenue-Ads-Rule) + [hagezi Pro](https://github.com/hagezi/dns-blocklists) 三源，
   每日发布到 Release 资产，Worker 只负责下载与查表（首字节桶索引 + 桶内二分），
   白名单豁免、CNAME / SVCB / HTTPS 伪装链检查、可配置拦截响应（NXDOMAIN / 0.0.0.0 / NOERROR 空）
-- 解析加速：上游对冲请求（主路 250ms 未应答即启动备路，先到先用）、
+- 解析加速：上游对冲请求（主路 150ms 未应答即启动备路，先到先用）、
+  Singleflight 合并同键并发回源（App 启动瞬间只打一次上游）、
+  真 LRU 内存缓存（热点域名不被 FIFO 误逐）、
   SWR 过期缓存（过期后立即用旧值应答并后台刷新， stale 窗口 30 分钟）、
   缓存时长遵循上游 TTL（30 秒 – 30 分钟）
 - 查询与拦截效果统计（可选，见 `/stats`），含上游平均延迟与缓存命中率
@@ -105,7 +107,8 @@ https://<你的 Worker 域名>/doh
 | 其他域名 | Google DNS | Cloudflare DNS |
 
 主上游出现网络错误、超时、异常响应或 DNS `SERVFAIL` 时启用同组备用上游；
-主路超过 250ms 未应答时两路并行对冲，先到的有效答案获胜；不会在国内和国外分组之间回退。
+主路超过 150ms 未应答时两路并行对冲，先到的有效答案获胜；不会在国内和国外分组之间回退。
+`ECH_GLOBAL_HTTPS=true`（默认）时，SVCB/HTTPS（Type 64/65）查询直接走 global 上游以保留完整 ECH 参数，跳过国内表查询；设为 `false` 时回退原有国内分流。广告拦截仍在分流之前执行。
 
 ## 配置
 
@@ -119,6 +122,7 @@ https://<你的 Worker 域名>/doh
 | `DOMESTIC_ECS_FALLBACK` | （空；填单个公网 IPv4/IPv6 地址） |
 | `GLOBAL_DOH_URL` | `https://dns.google/dns-query` |
 | `GLOBAL_FALLBACK_DOH_URL` | `https://cloudflare-dns.com/dns-query` |
+| `ECH_GLOBAL_HTTPS` | `true`（SVCB/HTTPS 走 global 上游；支持 `true/1/on` 与 `false/0/off`） |
 | `ADBLOCK_ENABLED` | `true` |
 | `ADBLOCK_LIST_URL` | `https://github.com/yiyievil/cloudflare-doh-ecs/releases/download/adlist-latest/adlist.txt` |
 | `ADBLOCK_PREBUILT` | `true`（信任离线产物，跳过 Worker 侧解析链） |
@@ -136,7 +140,8 @@ https://<你的 Worker 域名>/doh
   - **国内域名**：若 Cloudflare 请求国家码非 `CN` 且配置了 `DOMESTIC_ECS_FALLBACK`，改用该公网 IP 的 `/24`（IPv4）或 `/48`（IPv6）子网，让国内 CDN 按用户所在城市运营商网段就近调度；未配置或国家码为 `CN` 时使用客户端真实地址。兜底值请填用户本地的公网 IP（例如家宽出口），私网/保留地址会被配置校验拒绝。
   - **海外域名**：若请求国家码为 `CN`（客户端直连 DoH），不向海外上游注入大陆 ECS，并清除客户端自带的 ECS，避免海外 CDN 把节点调度回大陆；其他情况沿用客户端地址，代理出口视角正好匹配海外流量。
   - 缓存键包含实际生效的 ECS 视角，兜底网段、直连网段与不注入 ECS 的请求互不污染；缓存命中路径不增加上游查询，解析速度不受影响。
-- DNS 响应缓存的键覆盖完整 question 与 ECS 子网，缓存时长取上游应答的最小 TTL（限制在 30 秒 – 30 分钟）；条目过期后 30 分钟内可 stale-while-revalidate：立即用旧值应答并后台刷新。
+- DNS 响应缓存的键覆盖完整 question 与 ECS 子网，缓存时长取上游应答的最小 TTL（限制在 30 秒 – 30 分钟）；条目过期后 30 分钟内可 stale-while-revalidate：立即用旧值应答并后台刷新。缓存命中会刷新 LRU 活跃序；同一缓存键的并发回源由 Singleflight 合并，各请求只替换自己的 DNS 事务 ID。
+- 国内域名表在 manifest 中持久化区域边界 `index`，冷启动直接复用合法边界并按首字节桶二分，跳过 1.4 MB 全量扫描；旧 manifest 无 `index` 时自动回退扫描，并在内容未变时补写一次。
 - 广告列表的首次引导与每日更新需一次性处理约 26 万条域名（约 5 MB）；若触发套餐 CPU 限制导致失败，会自动退避重试，已入库的列表继续生效，不影响正常拦截。查询路径仅做 sha256 完整性校验与桶内二分，单次命中约 1–4 微秒；首字节桶索引在建表时一次算好，38 次二分下界定位，算法本体耗时约 0.1 ms（首次调用含 JIT 预热约 1 ms）。
 - 每个上游超时为 2 秒；对冲并行下，最坏等待约 2 秒。
 - DNS 层拦截无法覆盖"广告与正文同域名"的场景（如部分信息流广告），这类需浏览器级（uBlock）或网关级方案补充。

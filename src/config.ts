@@ -15,6 +15,7 @@ export interface WorkerConfig {
   domesticUrls: readonly [string, string];
   domesticEcsFallback: EcsSubnet | null;
   globalUrls: readonly [string, string];
+  echGlobalHttps: boolean;
   adblockEnabled: boolean;
   adblockListUrl: string;
   adblockResponse: AdblockResponseMode;
@@ -77,6 +78,19 @@ function validateDomesticEcsFallback(value: string | undefined): EcsSubnet | nul
   return subnet;
 }
 
+// SVCB/HTTPS 是否强制走 global 上游（缺省开启）；关闭后回退原有国内分流。
+function validateEchGlobalHttps(value: string | undefined): boolean {
+  if (value === undefined) return true;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "" || normalized === "true" || normalized === "1" || normalized === "on") {
+    return true;
+  }
+  if (normalized === "false" || normalized === "0" || normalized === "off") {
+    return false;
+  }
+  throw new Error("invalid_ech_global_https");
+}
+
 function validateAdblockEnabled(value: string | undefined): boolean {
   if (value === undefined) return true;
   const normalized = value.trim().toLowerCase();
@@ -109,6 +123,7 @@ export function readConfig(env: Env): WorkerConfig {
       validateUpstream(env.GLOBAL_DOH_URL, DEFAULT_GLOBAL),
       validateUpstream(env.GLOBAL_FALLBACK_DOH_URL, DEFAULT_GLOBAL_FALLBACK)
     ],
+    echGlobalHttps: validateEchGlobalHttps(env.ECH_GLOBAL_HTTPS),
     adblockEnabled: validateAdblockEnabled(env.ADBLOCK_ENABLED),
     adblockListUrl: validateUpstream(env.ADBLOCK_LIST_URL, DEFAULT_ADBLOCK_LIST_URL),
     adblockResponse: validateAdblockResponse(env.ADBLOCK_RESPONSE)
