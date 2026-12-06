@@ -29,9 +29,11 @@ const API_BASE = "https://api.cloudflare.com/client/v4";
 const DATA_KEY_PREFIX = "adlist:data:";
 const MANIFEST_KEY = "adlist:active";
 const REQUEST_TIMEOUT_MS = 60_000;
-// Cloudflare KV 是最终一致：PUT 成功后 GET 偶发短暂 404。回读校验按阶梯退避重试。
-const READBACK_ATTEMPTS = 6;
-const READBACK_BACKOFF_MS = [2000, 4000, 6000, 8000, 10000];
+// Cloudflare KV 对不存在的键有约 60 秒负缓存：PUT 后立刻 GET 可能把 404 缓存住。
+// 先等 5 秒再读；后续重试总跨度 95 秒，合计覆盖 100 秒，确保负缓存过期后能读回。
+const READBACK_INITIAL_DELAY_MS = 5000;
+const READBACK_ATTEMPTS = 5;
+const READBACK_BACKOFF_MS = [15000, 20000, 30000, 30000];
 
 function fail(message) {
   console.error(`[kv] ${message}`);
@@ -146,7 +148,7 @@ async function readBackWithRetry(key) {
       // 瞬时网络错误（含超时）按暂态处理。
       lastReason = error instanceof Error ? error.message : String(error);
       if (attempt < READBACK_ATTEMPTS) {
-        const waitMs = READBACK_BACKOFF_MS[attempt - 1] ?? 10_000;
+        const waitMs = READBACK_BACKOFF_MS[attempt - 1] ?? 30_000;
         console.log(
           `[kv] 回读暂未就绪，${waitMs / 1000}s 后重试 (${attempt + 1}/${READBACK_ATTEMPTS})...`
         );
@@ -165,7 +167,7 @@ async function readBackWithRetry(key) {
       ? "读到空值（404）"
       : result.detail ?? `HTTP ${result.status}`;
     if (attempt < READBACK_ATTEMPTS) {
-      const waitMs = READBACK_BACKOFF_MS[attempt - 1] ?? 10_000;
+      const waitMs = READBACK_BACKOFF_MS[attempt - 1] ?? 30_000;
       console.log(
         `[kv] 回读暂未就绪，${waitMs / 1000}s 后重试 (${attempt + 1}/${READBACK_ATTEMPTS})...`
       );
@@ -214,6 +216,10 @@ async function main() {
 
   await kvPut(version, buffer, "application/octet-stream");
   console.log(`[kv] 已上传 ${version}`);
+
+  // 先让 KV 写入可见，避免刚 PUT 完就 GET 撞上 60 秒 404 负缓存。
+  console.log(`[kv] 等待 ${READBACK_INITIAL_DELAY_MS / 1000}s 后回读校验...`);
+  await new Promise((done) => setTimeout(done, READBACK_INITIAL_DELAY_MS));
 
   // 回读校验：完整性这件事放在 CI，Worker 冷启动才能不做 sha256
   const readback = await readBackWithRetry(version);
