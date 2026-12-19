@@ -16,6 +16,7 @@ export interface WorkerConfig {
   domesticEcsFallback: EcsSubnet | null;
   globalUrls: readonly [string, string];
   echGlobalHttps: boolean;
+  forceDomesticDomains: readonly string[];
   adblockEnabled: boolean;
   adblockListUrl: string;
   adblockResponse: AdblockResponseMode;
@@ -103,6 +104,18 @@ function validateAdblockEnabled(value: string | undefined): boolean {
   throw new Error("invalid_adblock_enabled");
 }
 
+function parseForceDomesticDomains(value: string | undefined): string[] {
+  if (value === undefined || value.trim() === "") return [];
+  const unique = new Set<string>();
+  for (const part of value.split(/[\s,;]+/)) {
+    const normalized = part.trim().toLowerCase().replace(/\.$/, "");
+    if (normalized.length > 0 && normalized.includes(".")) {
+      unique.add(normalized);
+    }
+  }
+  return [...unique];
+}
+
 function validateAdblockResponse(value: string | undefined): AdblockResponseMode {
   const normalized = (value ?? "nxdomain").trim().toLowerCase();
   if (normalized === "nxdomain" || normalized === "zeroip" || normalized === "empty") {
@@ -124,6 +137,7 @@ export function readConfig(env: Env): WorkerConfig {
       validateUpstream(env.GLOBAL_FALLBACK_DOH_URL, DEFAULT_GLOBAL_FALLBACK)
     ],
     echGlobalHttps: validateEchGlobalHttps(env.ECH_GLOBAL_HTTPS),
+    forceDomesticDomains: parseForceDomesticDomains(env.FORCE_DOMESTIC_DOMAINS),
     adblockEnabled: validateAdblockEnabled(env.ADBLOCK_ENABLED),
     adblockListUrl: validateUpstream(env.ADBLOCK_LIST_URL, DEFAULT_ADBLOCK_LIST_URL),
     adblockResponse: validateAdblockResponse(env.ADBLOCK_RESPONSE)

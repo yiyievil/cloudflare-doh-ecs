@@ -48,8 +48,13 @@ const STALE_WINDOW_MS = 30 * 60 * 1000;
 // 主路上游超过该时长未应答即启动备路对冲，先到先用
 const HEDGE_DELAY_MS = 150;
 
-// 内存级 DNS 响应缓存，减少重复上游查询
+// 内存级 DNS 响应缓存，减少重复上游查询；同时限制条目数与总字节数，防 Isolate 128 MB OOM
 const DNS_CACHE_MAX_SIZE = 4096;
+const MAX_CACHEABLE_RESPONSE_BYTES = 4096;
+const DNS_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+// 拒绝公网反射/区域传送类非常规查询（IXFR=251, AXFR=252, ANY=255）
+const BLOCKED_QTYPES = new Set([251, 252, 255]);
+
 interface DnsCacheEntry {
   body: Uint8Array;
   expiresAt: number;
@@ -59,6 +64,7 @@ interface DnsCacheEntry {
   adVersion: string | null;
 }
 const dnsCache = new Map<string, DnsCacheEntry>();
+let dnsCacheBytes = 0;
 const refreshInflight = new Set<string>();
 interface DnsFetchOutcome {
   body: Uint8Array;
@@ -68,28 +74,10 @@ interface DnsFetchOutcome {
 // 同一 cacheKey 的并发回源只打一次上游；App 启动瞬间的重复查询直接复用结果。
 const inflightQueries = new Map<string, Promise<DnsFetchOutcome | null>>();
 
-// 需强制走国内 DNS 的域名（国内可访问性更好），避免被分流到国外上游
-const FORCE_DOMESTIC_SUFFIXES = [
-  "github.com",
-  "github.io",
-  "githubapp.com",
-  "githubassets.com",
-  "githubusercontent.com",
-  "githubcopilot.com",
-  "github.blog",
-  "github.dev",
-  "raw.githubusercontent.com",
-  "objects.githubusercontent.com",
-  "codeload.github.com",
-  "api.github.com",
-  "avatars.githubusercontent.com"
-];
-
-function isForcedDomestic(ruleName: string): boolean {
+function isForcedDomestic(ruleName: string, suffixes: readonly string[]): boolean {
+  if (suffixes.length === 0) return false;
   const lower = ruleName.toLowerCase();
-  return FORCE_DOMESTIC_SUFFIXES.some((suffix) =>
-    lower === suffix || lower.endsWith("." + suffix)
-  );
+  return suffixes.some((suffix) => lower === suffix || lower.endsWith("." + suffix));
 }
 
 // 缓存键必须覆盖完整 question 与 ECS 子网：截断键会让长域名互相污染，
@@ -121,30 +109,44 @@ function withTransactionId(body: Uint8Array, query: Uint8Array): Uint8Array {
   return copy;
 }
 
+function dnsCacheDelete(key: string): void {
+  const existing = dnsCache.get(key);
+  if (existing === undefined) return;
+  dnsCacheBytes -= existing.body.byteLength;
+  dnsCache.delete(key);
+}
+
 function dnsCacheSet(
   key: string,
   body: Uint8Array,
   ttlSeconds: number,
   adVersion: string | null
 ): void {
-  if (key === "") return;
-  if (dnsCache.size >= DNS_CACHE_MAX_SIZE) {
-    // 简单淘汰：删除最早插入的条目
+  if (key === "" || body.byteLength > MAX_CACHEABLE_RESPONSE_BYTES) return;
+  dnsCacheDelete(key);
+  while (
+    dnsCache.size >= DNS_CACHE_MAX_SIZE ||
+    dnsCacheBytes + body.byteLength > DNS_CACHE_MAX_BYTES
+  ) {
     const firstKey = dnsCache.keys().next().value;
-    if (firstKey !== undefined) dnsCache.delete(firstKey);
+    if (firstKey === undefined) break;
+    dnsCacheDelete(firstKey);
   }
+  const copy = body.slice();
   const expiresAt = Date.now() + ttlSeconds * 1000;
   dnsCache.set(key, {
-    body: body.slice(),
+    body: copy,
     expiresAt,
     staleUntil: expiresAt + STALE_WINDOW_MS,
     maxAge: ttlSeconds,
     adVersion
   });
+  dnsCacheBytes += copy.byteLength;
 }
 
 function resetDnsCacheForTest(): void {
   dnsCache.clear();
+  dnsCacheBytes = 0;
   refreshInflight.clear();
   inflightQueries.clear();
 }
@@ -204,7 +206,8 @@ function dnsResponse(body: Uint8Array, status = 200, cacheMaxAge = 0): Response 
     "Content-Type": DNS_CONTENT_TYPE,
     "X-Content-Type-Options": "nosniff"
   };
-  headers["Cache-Control"] = cacheMaxAge > 0 ? `public, max-age=${cacheMaxAge}` : "no-store";
+  // 含 ECS 视角的解析结果不可跨用户共享，必须用 private
+  headers["Cache-Control"] = cacheMaxAge > 0 ? `private, max-age=${cacheMaxAge}` : "no-store";
   return new Response(toArrayBuffer(body), { status, headers });
 }
 
@@ -438,7 +441,7 @@ async function determineDomestic(
   }
   const ruleName = parsed.question.name.ruleName;
   if (ruleName === null) return false;
-  if (isForcedDomestic(ruleName)) return true;
+  if (isForcedDomestic(ruleName, config.forceDomesticDomains)) return true;
   const rules = await ensureRules(env);
   return rules !== null && isDomesticDomain(rules, ruleName);
 }
@@ -577,6 +580,10 @@ async function handleDns(
   }
   recordQuery();
 
+  if (BLOCKED_QTYPES.has(parsed.question.type)) {
+    return dnsResponse(buildDnsError(originalQuery, 5, parsed.question));
+  }
+
   const qname = parsed.question.name.ruleName;
   let adLists: AdBlockLists | null = null;
   if (config.adblockEnabled && qname !== null) {
@@ -598,9 +605,10 @@ async function handleDns(
 
   let clientSubnet: EcsSubnet | null = null;
   try {
+    // Cloudflare 边缘权威头 CF-Connecting-IP 优先，防止客户端伪造 X-Forwarded-For 污染 ECS 与缓存
     const ip =
-      clientIpFromXff(request.headers.get("x-forwarded-for")) ??
-      clientIpFromSingleHeader(request.headers.get("cf-connecting-ip"));
+      clientIpFromSingleHeader(request.headers.get("cf-connecting-ip")) ??
+      clientIpFromXff(request.headers.get("x-forwarded-for"));
     clientSubnet = subnetForEcs(ip, ECS_IPV4_PREFIX, ECS_IPV6_PREFIX);
   } catch {
     return dnsResponse(buildDnsError(originalQuery, 2, parsed.question));
@@ -625,7 +633,7 @@ async function handleDns(
   let entry = cacheKey === "" ? undefined : dnsCache.get(cacheKey);
   // 拦截表版本变了就整体作废，避免继续用旧判定
   if (entry !== undefined && entry.adVersion !== adVersion) {
-    dnsCache.delete(cacheKey);
+    dnsCacheDelete(cacheKey);
     entry = undefined;
   }
   const now = Date.now();
@@ -637,7 +645,8 @@ async function handleDns(
         dnsCache.delete(cacheKey);
         dnsCache.set(cacheKey, entry);
       }
-      return dnsResponse(withTransactionId(entry.body, originalQuery), 200, entry.maxAge);
+      const remaining = Math.max(1, Math.ceil((entry.expiresAt - now) / 1000));
+      return dnsResponse(withTransactionId(entry.body, originalQuery), 200, remaining);
     }
     if (now <= entry.staleUntil) {
       recordCacheHit(true);
@@ -655,7 +664,7 @@ async function handleDns(
       }
       return dnsResponse(withTransactionId(entry.body, originalQuery), 200);
     }
-    dnsCache.delete(cacheKey);
+    dnsCacheDelete(cacheKey);
   }
 
   let forwardedQuery: Uint8Array;
@@ -704,12 +713,9 @@ async function handleRequestInner(request: Request, env: Env, ctx?: WaitUntil): 
   }
   const expectedPath = env.DOH_PATH ?? "/doh";
 
-  // 纯 DoH 域名，非 DoH 路径返回提示
+  // 非 DoH 路径直接返回空 404，不向公网扫描器暴露端点路径与协议提示
   if (url.pathname !== expectedPath) {
-    return new Response("DNS-over-HTTPS endpoint. Use /doh with GET ?dns= or POST application/dns-message.", {
-      status: 200,
-      headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }
-    });
+    return emptyResponse(404);
   }
 
   let config: WorkerConfig;

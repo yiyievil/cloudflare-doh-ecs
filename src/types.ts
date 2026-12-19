@@ -10,6 +10,8 @@ export interface Env {
   GLOBAL_FALLBACK_DOH_URL?: string;
   // 开启时 SVCB/HTTPS 查询强制走 global 上游，保留完整 ECH 参数。
   ECH_GLOBAL_HTTPS?: string;
+  // 可选：强制走国内上游的域名后缀列表（空格/逗号分隔），缺省为空。
+  FORCE_DOMESTIC_DOMAINS?: string;
   ADBLOCK_ENABLED?: string;
   ADBLOCK_LIST_URL?: string;
   ADBLOCK_EXTRA_BLOCKLIST?: string;
@@ -38,6 +40,14 @@ export interface RuleManifest {
     fullEnd: number;
     regexpStart: number;
   };
+  // 可选：previous 版本的区域边界缓存，回退时同样免全量扫描。
+  previousIndex?: {
+    plainStart: number;
+    plainEnd: number;
+    fullStart: number;
+    fullEnd: number;
+    regexpStart: number;
+  } | null;
 }
 
 // 只依赖 waitUntil，测试可直接传最小实现。

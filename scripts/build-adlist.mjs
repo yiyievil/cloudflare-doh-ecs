@@ -74,7 +74,7 @@ function isDomainByte(value) {
 
 function normalizeDomain(value) {
   const domain = value.trim().toLowerCase().replace(/\.$/, "");
-  if (domain.length === 0 || domain.length > 253) return null;
+  if (domain.length === 0 || domain.length > 253 || !domain.includes(".")) return null;
   let previousDot = true;
   for (let i = 0; i < domain.length; i += 1) {
     const c = domain.charCodeAt(i);
@@ -202,6 +202,9 @@ async function fetchSource(url) {
         headers: { "user-agent": USER_AGENT, accept: "text/plain, */*" }
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (response.url !== "" && !response.url.startsWith("https://")) {
+        throw new Error(`重定向被降级至非 HTTPS 地址：${response.url}`);
+      }
       const type = (response.headers.get("content-type") ?? "").toLowerCase();
       if (type.includes("text/html")) throw new Error("返回 HTML（可能被网关拦截）");
       const text = await response.text();
@@ -234,7 +237,8 @@ async function main() {
   const sources = resolveSources();
 
   const blocked = new Set();
-  const allowed = new Set();
+  const upstreamAllowed = new Set();
+  const localAllowed = new Set();
   let parsedLines = 0;
 
   console.log(`[adlist] 聚合 ${sources.length} 个源`);
@@ -246,12 +250,18 @@ async function main() {
       if (parsed === null) continue;
       sourceLines += 1;
       for (const domain of parsed.domains) {
-        if (parsed.allow) allowed.add(domain);
+        if (parsed.allow) upstreamAllowed.add(domain);
         else blocked.add(domain);
       }
     }
     parsedLines += sourceLines;
     console.log(`[adlist]   ${source} → ${sourceLines} 行，累计 ${blocked.size} 条黑名单`);
+  }
+
+  // 先应用外部源 @@ 例外，避免外部源静默覆盖本地 config/adblock-extra.txt
+  let removedByUpstreamAllow = 0;
+  for (const domain of upstreamAllowed) {
+    if (blocked.delete(domain)) removedByUpstreamAllow += 1;
   }
 
   const extraText = await readOptionalText(resolve(repoRoot, "config/adblock-extra.txt"));
@@ -261,7 +271,7 @@ async function main() {
       const parsed = parseListLine(rawLine);
       if (parsed === null) continue;
       for (const domain of parsed.domains) {
-        if (parsed.allow) allowed.add(domain);
+        if (parsed.allow) localAllowed.add(domain);
         else if (!blocked.has(domain)) {
           blocked.add(domain);
           added += 1;
@@ -278,8 +288,8 @@ async function main() {
       const parsed = parseListLine(rawLine);
       if (parsed === null) continue;
       for (const domain of parsed.domains) {
-        if (!allowed.has(domain)) {
-          allowed.add(domain);
+        if (!localAllowed.has(domain)) {
+          localAllowed.add(domain);
           added += 1;
         }
       }
@@ -287,8 +297,8 @@ async function main() {
     console.log(`[adlist]   config/adblock-allowlist.txt → 白名单 ${added} 条`);
   }
 
-  let removedByAllow = 0;
-  for (const domain of allowed) {
+  let removedByAllow = removedByUpstreamAllow;
+  for (const domain of localAllowed) {
     if (blocked.delete(domain)) removedByAllow += 1;
   }
 
@@ -304,7 +314,12 @@ async function main() {
       `产物 ${formatBytes(buffer.byteLength)} 超过 16 MB 上限，需再精简源或加严白名单`
     );
   }
+  const defaultMinDomains = process.env.ADLIST_SOURCES ? 1000 : 50000;
+  const minDomains = Number(process.env.ADLIST_MIN_DOMAINS ?? defaultMinDomains);
   if (domains.length === 0) throw new Error("聚合结果为空，拒绝写入");
+  if (Number.isFinite(minDomains) && domains.length < minDomains) {
+    throw new Error(`聚合条目骤降至 ${domains.length}（低于安全阈值 ${minDomains}），拒绝覆盖线上规则`);
+  }
 
   await mkdir(dirname(target), { recursive: true });
   await writeFile(target, buffer);

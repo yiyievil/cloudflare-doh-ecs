@@ -67,13 +67,10 @@ export function rewriteEcs(
     return output;
   }
 
-  if (info.optAdditionalIndex !== info.additionalCount - 1) {
-    throw new DnsFormatError("opt_must_be_last_additional");
-  }
-
   const options = filteredOptions(message, info, subnet);
   const prefix = message.slice(0, info.opt.rdataStart);
-  const output = concatBytes([prefix, options]);
+  const suffix = message.slice(info.opt.rdataEnd);
+  const output = concatBytes([prefix, options, suffix]);
   writeU16(output, info.opt.rdataStart - 2, options.length);
   return output;
 }

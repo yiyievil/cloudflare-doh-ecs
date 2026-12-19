@@ -3,7 +3,7 @@
   "name": "cloudflare-doh-ecs",
   "main": "src/index.ts",
   "compatibility_date": "2026-07-27",
-  "workers_dev": true,
+  "workers_dev": false,
   "kv_namespaces": [
     {
       "binding": "RULES_KV","id": "b658bda3b3184c589bcdd368e4ab50f1"
@@ -18,7 +18,7 @@
     "GLOBAL_FALLBACK_DOH_URL": "https://cloudflare-dns.com/dns-query",
     "ECH_GLOBAL_HTTPS": "true",
     "ADBLOCK_ENABLED": "true",
-    "ADBLOCK_ALLOWLIST": "wxs.qq.com wxsnsdy.tc.qq.com",
+    "ADBLOCK_ALLOWLIST": "wxs.qq.com wxsnsdy.tc.qq.com sporttery.cn",
     "ADBLOCK_LIST_URL": "https://github.com/yiyievil/cloudflare-doh-ecs/releases/download/adlist-latest/adlist.txt",
     "ADBLOCK_PREBUILT": "true",
     "ADBLOCK_SYNC_MODE": "external",

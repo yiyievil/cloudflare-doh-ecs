@@ -63,12 +63,19 @@ function loadCredentials() {
   token = (process.env.CLOUDFLARE_API_TOKEN ?? "").trim();
   accountId = (process.env.CLOUDFLARE_ACCOUNT_ID ?? "").trim();
   namespaceId = (process.env.CLOUDFLARE_KV_NAMESPACE_ID ?? "").trim();
-  if (token === "") fail("缺少 CLOUDFLARE_API_TOKEN");
-  if (accountId === "") fail("缺少 CLOUDFLARE_ACCOUNT_ID");
+  if (token === "" || accountId === "") {
+    if (process.env.GITHUB_ACTIONS === "true") {
+      console.log("[kv] 未配置 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID，跳过 KV 直推");
+      return false;
+    }
+    if (token === "") fail("缺少 CLOUDFLARE_API_TOKEN");
+    fail("缺少 CLOUDFLARE_ACCOUNT_ID");
+  }
   if (namespaceId === "") namespaceId = readNamespaceFromWrangler();
   if (namespaceId === "") {
     fail("缺少 CLOUDFLARE_KV_NAMESPACE_ID，且无法从 wrangler.jsonc 读到 RULES_KV 的 id");
   }
+  return true;
 }
 
 const valuesUrl = (key) =>
@@ -186,7 +193,7 @@ function decodeText(bytes) {
 }
 
 async function main() {
-  loadCredentials();
+  if (!loadCredentials()) return;
   const target = resolve(process.cwd(), process.argv[2] ?? "dist/adlist.txt");
   const buffer = readFileSync(target);
   if (buffer.byteLength === 0) fail(`${target} 是空文件`);

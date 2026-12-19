@@ -12,6 +12,7 @@ export const ADLIST_ALLOWLIST_KEY = "adlist:allowlist";
 export const MAX_AD_BYTES = 16 * 1024 * 1024;
 const MIN_AD_BYTES = 1;
 const AD_RECHECK_MS = 15 * 60 * 1000;
+const AD_FAILURE_RETRY_MS = 30 * 1000;
 const BOOTSTRAP_RETRY_MS = 60 * 1000;
 const BOOTSTRAP_TIMEOUT_MS = 15_000;
 const VERSION_KEY_PREFIX = "adlist:data:";
@@ -49,7 +50,7 @@ function isDomainByte(value: number): boolean {
 
 function normalizeDomain(value: string): string | null {
   const domain = value.trim().toLowerCase().replace(/\.$/, "");
-  if (domain.length === 0 || domain.length > 253) return null;
+  if (domain.length === 0 || domain.length > 253 || !domain.includes(".")) return null;
   // 逐字符校验（等价于 /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/），比正则快数倍：
   // 更新管线要处理 10 万+ 行
   let previousDot = true; // 首字符视同跟在点后，禁止空标签
@@ -374,7 +375,12 @@ async function loadAllowlist(env: Env): Promise<ReadonlySet<string>> {
 }
 
 async function readAdManifest(env: Env): Promise<RuleManifest | null> {
-  const manifest = await env.RULES_KV.get<RuleManifest>(ADLIST_MANIFEST_KEY, "json");
+  let manifest: RuleManifest | null;
+  try {
+    manifest = await env.RULES_KV.get<RuleManifest>(ADLIST_MANIFEST_KEY, "json");
+  } catch {
+    return null;
+  }
   if (
     manifest === null ||
     typeof manifest.active !== "string" ||
@@ -418,7 +424,8 @@ async function refreshLists(
     const manifest = await readAdManifest(env);
     if (manifest === null) {
       const block = cachedLists?.block ?? null;
-      cachedLists = { block, allow, checkedAt: now };
+      const checkedAt = block === null ? now - AD_RECHECK_MS + AD_FAILURE_RETRY_MS : now;
+      cachedLists = { block, allow, checkedAt };
       return cachedLists;
     }
     let block = cachedLists?.block ?? null;
@@ -435,7 +442,8 @@ async function refreshLists(
     } else {
       block = { ...block, checkedAt: now };
     }
-    cachedLists = { block, allow, checkedAt: now };
+    const checkedAt = block === null ? now - AD_RECHECK_MS + AD_FAILURE_RETRY_MS : now;
+    cachedLists = { block, allow, checkedAt };
     return cachedLists;
   } catch {
     return cachedLists;

@@ -29,9 +29,9 @@ describe("adlist normalization", () => {
   });
 
   it("keeps single-label and underscore domains", () => {
-    expect(normalizeDomainList("localhost\n_dmarc.foo.com\nxn--fiq228c.com")).toEqual([
+    // 拒绝单标签 TLD（如 com / localhost），防止上游投毒在父子域剪枝时清空整类域名
+    expect(normalizeDomainList("com\nlocalhost\n_dmarc.foo.com\nxn--fiq228c.com")).toEqual([
       "_dmarc.foo.com",
-      "localhost",
       "xn--fiq228c.com"
     ]);
   });

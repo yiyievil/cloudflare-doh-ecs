@@ -87,7 +87,7 @@ describe("EDNS Client Subnet rewriting", () => {
     ).toThrowError("truncated_edns_option_data");
   });
 
-  it("rejects an OPT that is not the final additional record", () => {
+  it("rewrites an OPT even when it is not the final additional record", () => {
     const query = makeQuery("qq.com", 1, { optOptions: new Uint8Array() });
     const extra = new Uint8Array(15);
     extra[0] = 0;
@@ -102,12 +102,14 @@ describe("EDNS Client Subnet rewriting", () => {
     writeU16(combined, 10, 2);
     const parsed = parseDnsMessage(combined);
     expect(readU32(combined, (parsed.opt?.rdataStart ?? 10) - 6)).toBe(0);
-    expect(() =>
-      rewriteEcs(
-        combined,
-        parsed,
-        subnetForEcs(parseIp("8.8.8.8"), 24, 48)
-      )
-    ).toThrowError("opt_must_be_last_additional");
+    const output = rewriteEcs(
+      combined,
+      parsed,
+      subnetForEcs(parseIp("8.8.8.8"), 24, 48)
+    );
+    const reparsed = parseDnsMessage(output);
+    expect(reparsed.additionalCount).toBe(2);
+    expect(reparsed.optAdditionalIndex).toBe(0);
+    expect(output.slice(output.length - 4)).toEqual(Uint8Array.of(1, 2, 3, 4));
   });
 });

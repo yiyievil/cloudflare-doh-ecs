@@ -33,3 +33,10 @@ wxsnsdy.wxs.qq.com
 wxsnsdythumb.wxs.qq.com
 wxsnsdysvp.wxs.qq.com
 wxsnsdy.tc.qq.com
+
+# ---------------------------------------------------------------------------
+# 中国体彩网（防误伤）
+# 说明：构建期精确剔除；wrangler.jsonc 的 ADBLOCK_ALLOWLIST 进一步做全子域放行。
+# ---------------------------------------------------------------------------
+sporttery.cn
+www.sporttery.cn

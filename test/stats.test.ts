@@ -22,11 +22,12 @@ describe("stats", () => {
     });
     const none = await handleStatsRequest(new Request("https://worker.example/stats"), env);
     expect(none.status).toBe(404);
-    const wrong = await handleStatsRequest(
-      new Request("https://worker.example/stats?token=nope"),
+    // 禁止通过 URL query 传递 token（即使正确也拒绝）
+    const queryToken = await handleStatsRequest(
+      new Request("https://worker.example/stats?token=secret"),
       env
     );
-    expect(wrong.status).toBe(404);
+    expect(queryToken.status).toBe(404);
     const header = await handleStatsRequest(
       new Request("https://worker.example/stats", { headers: { "x-stats-token": "nope" } }),
       env
@@ -46,7 +47,7 @@ describe("stats", () => {
     await flushStats(env);
 
     const response = await handleStatsRequest(
-      new Request("https://worker.example/stats?token=secret"),
+      new Request("https://worker.example/stats", { headers: { "x-stats-token": "secret" } }),
       env
     );
     expect(response.status).toBe(200);
@@ -78,7 +79,7 @@ describe("stats", () => {
     );
 
     const response = await handleStatsRequest(
-      new Request("https://worker.example/stats?token=secret"),
+      new Request("https://worker.example/stats", { headers: { authorization: "Bearer secret" } }),
       env
     );
     const body = (await response.json()) as {
@@ -112,7 +113,7 @@ describe("stats", () => {
     });
     await kv.put("stats:2020-01-01:broken", "not-json{");
     const response = await handleStatsRequest(
-      new Request("https://worker.example/stats?token=secret"),
+      new Request("https://worker.example/stats", { headers: { "x-stats-token": "secret" } }),
       env
     );
     const body = (await response.json()) as { total: number; blocked: number };

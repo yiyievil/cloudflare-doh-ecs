@@ -6,9 +6,15 @@ const STATS_PREFIX = "stats:";
 const STATS_FLUSH_INTERVAL_MS = 15 * 60 * 1000;
 const STATS_TOP_LIMIT = 50;
 const STATS_TOP_MAP_LIMIT = 200;
-const STATS_MAX_AGE_DAYS = 31;
+const STATS_MAX_AGE_DAYS = 14;
+// Workers Free 单次调用最多 50 次 subrequest：为 list + get/delete 留足安全余量
+const STATS_MAX_READ_KEYS = 40;
+const STATS_MAX_DELETE_PER_RUN = 40;
+const STATS_BATCH_SIZE = 10;
+const statsEncoder = new TextEncoder();
 
 interface StatsState {
+  currentDate: string;
   total: number;
   blocked: number;
   top: Map<string, number>;
@@ -31,6 +37,7 @@ function currentIsolateId(): string {
 }
 
 const state: StatsState = {
+  currentDate: "",
   total: 0,
   blocked: 0,
   top: new Map<string, number>(),
@@ -42,17 +49,39 @@ const state: StatsState = {
   dirty: false
 };
 
+function ensureCurrentDate(): void {
+  const today = dateKey();
+  if (state.currentDate === "") {
+    state.currentDate = today;
+    return;
+  }
+  if (state.currentDate !== today) {
+    // 跨日后重置内存计数，避免前一日累计值重复写入次日 key
+    state.currentDate = today;
+    state.total = 0;
+    state.blocked = 0;
+    state.top.clear();
+    state.cacheHits = 0;
+    state.staleServed = 0;
+    state.upstreamMs = 0;
+    state.upstreamCount = 0;
+    state.dirty = false;
+  }
+}
+
 const noStoreHeaders: Record<string, string> = {
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff"
 };
 
 export function recordQuery(): void {
+  ensureCurrentDate();
   state.total += 1;
   state.dirty = true;
 }
 
 export function recordBlocked(domain: string): void {
+  ensureCurrentDate();
   state.blocked += 1;
   if (state.top.size < STATS_TOP_MAP_LIMIT || state.top.has(domain)) {
     state.top.set(domain, (state.top.get(domain) ?? 0) + 1);
@@ -61,12 +90,14 @@ export function recordBlocked(domain: string): void {
 }
 
 export function recordCacheHit(stale = false): void {
+  ensureCurrentDate();
   state.cacheHits += 1;
   if (stale) state.staleServed += 1;
   state.dirty = true;
 }
 
 export function recordUpstreamLatency(ms: number): void {
+  ensureCurrentDate();
   state.upstreamMs += ms;
   state.upstreamCount += 1;
   state.dirty = true;
@@ -83,7 +114,8 @@ function topEntries(map: Map<string, number>): [string, number][] {
 // 把当前 isolate 的计数写入 KV。key 按「日期:isolate」隔离，多 isolate 写入互不覆盖。
 export async function flushStats(env: Env): Promise<void> {
   if (!state.dirty) return;
-  const key = `${STATS_PREFIX}${dateKey()}:${currentIsolateId()}`;
+  const day = state.currentDate || dateKey();
+  const key = `${STATS_PREFIX}${day}:${currentIsolateId()}`;
   const payload = {
     total: state.total,
     blocked: state.blocked,
@@ -126,49 +158,84 @@ async function listStatsKeys(env: Env): Promise<string[]> {
   return names;
 }
 
+function extractHeaderToken(request: Request): string | null {
+  const headerToken = request.headers.get("x-stats-token");
+  if (headerToken !== null && headerToken.length > 0) return headerToken;
+  const auth = request.headers.get("authorization");
+  if (auth !== null && auth.toLowerCase().startsWith("bearer ")) {
+    const bearer = auth.slice(7).trim();
+    if (bearer.length > 0) return bearer;
+  }
+  return null;
+}
+
+async function constantTimeTokenEqual(expected: string, provided: string): Promise<boolean> {
+  const [aBuf, bBuf] = await Promise.all([
+    crypto.subtle.digest("SHA-256", statsEncoder.encode(expected)),
+    crypto.subtle.digest("SHA-256", statsEncoder.encode(provided))
+  ]);
+  const a = new Uint8Array(aBuf);
+  const b = new Uint8Array(bBuf);
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  }
+  return diff === 0;
+}
+
 export async function handleStatsRequest(request: Request, env: Env): Promise<Response> {
   const token = env.STATS_TOKEN;
   if (token === undefined || token.length === 0) {
     return new Response(null, { status: 404, headers: noStoreHeaders });
   }
-  const url = new URL(request.url);
-  const provided = url.searchParams.get("token") ?? request.headers.get("x-stats-token");
-  if (provided !== token) {
+  // 仅允许通过 Header（X-Stats-Token 或 Authorization: Bearer）传递，禁止 URL query 泄露
+  const provided = extractHeaderToken(request);
+  if (provided === null || !(await constantTimeTokenEqual(token, provided))) {
     return new Response(null, { status: 404, headers: noStoreHeaders });
   }
 
+  const allKeys = await listStatsKeys(env);
+  const selectedKeys = allKeys.sort().reverse().slice(0, STATS_MAX_READ_KEYS);
   const totals = { total: 0, blocked: 0, cacheHits: 0, staleServed: 0, upstreamMs: 0, upstreamCount: 0, isolates: 0 };
   const top = new Map<string, number>();
-  for (const name of await listStatsKeys(env)) {
-    let raw: unknown = null;
-    try {
-      raw = await env.RULES_KV.get(name, "json");
-    } catch {
-      continue; // 单条快照损坏不影响整体聚合。
-    }
-    if (raw === null || typeof raw !== "object") continue;
-    const entry = raw as {
-      total?: unknown; blocked?: unknown; cacheHits?: unknown; staleServed?: unknown;
-      upstreamMs?: unknown; upstreamCount?: unknown; top?: unknown;
-    };
-    if (typeof entry.total === "number") totals.total += entry.total;
-    if (typeof entry.blocked === "number") totals.blocked += entry.blocked;
-    if (typeof entry.cacheHits === "number") totals.cacheHits += entry.cacheHits;
-    if (typeof entry.staleServed === "number") totals.staleServed += entry.staleServed;
-    if (typeof entry.upstreamMs === "number") totals.upstreamMs += entry.upstreamMs;
-    if (typeof entry.upstreamCount === "number") totals.upstreamCount += entry.upstreamCount;
-    if (Array.isArray(entry.top)) {
-      for (const item of entry.top) {
-        if (Array.isArray(item) && typeof item[0] === "string" && typeof item[1] === "number") {
-          top.set(item[0], (top.get(item[0]) ?? 0) + item[1]);
+
+  for (let i = 0; i < selectedKeys.length; i += STATS_BATCH_SIZE) {
+    const batch = selectedKeys.slice(i, i + STATS_BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map(async (name): Promise<unknown> => {
+        try {
+          return await env.RULES_KV.get(name, "json");
+        } catch {
+          return null; // 单条快照损坏不影响整体聚合。
+        }
+      })
+    );
+    for (const raw of results) {
+      if (raw === null || typeof raw !== "object") continue;
+      const entry = raw as {
+        total?: unknown; blocked?: unknown; cacheHits?: unknown; staleServed?: unknown;
+        upstreamMs?: unknown; upstreamCount?: unknown; top?: unknown;
+      };
+      if (typeof entry.total === "number") totals.total += entry.total;
+      if (typeof entry.blocked === "number") totals.blocked += entry.blocked;
+      if (typeof entry.cacheHits === "number") totals.cacheHits += entry.cacheHits;
+      if (typeof entry.staleServed === "number") totals.staleServed += entry.staleServed;
+      if (typeof entry.upstreamMs === "number") totals.upstreamMs += entry.upstreamMs;
+      if (typeof entry.upstreamCount === "number") totals.upstreamCount += entry.upstreamCount;
+      if (Array.isArray(entry.top)) {
+        for (const item of entry.top) {
+          if (Array.isArray(item) && typeof item[0] === "string" && typeof item[1] === "number") {
+            top.set(item[0], (top.get(item[0]) ?? 0) + item[1]);
+          }
         }
       }
+      totals.isolates += 1;
     }
-    totals.isolates += 1;
   }
   const body = JSON.stringify(
     {
       ...totals,
+      truncated: allKeys.length > selectedKeys.length,
       upstreamAvgMs:
         totals.upstreamCount > 0 ? Math.round(totals.upstreamMs / totals.upstreamCount) : 0,
       cacheHitRate: totals.total > 0 ? Math.round((totals.cacheHits / totals.total) * 100) : 0,
@@ -183,28 +250,35 @@ export async function handleStatsRequest(request: Request, env: Env): Promise<Re
   });
 }
 
-// Cron 调用：清理超过保留期的统计快照。
+// Cron 调用：清理超过保留期的统计快照（单次受限于 Free 50 subrequest 上限）。
 export async function cleanupStats(env: Env): Promise<number> {
   const cutoff = new Date(Date.now() - STATS_MAX_AGE_DAYS * 86_400_000)
     .toISOString()
     .slice(0, 10);
+  const expired = (await listStatsKeys(env))
+    .filter((name) => name.slice(STATS_PREFIX.length, STATS_PREFIX.length + 10) < cutoff)
+    .slice(0, STATS_MAX_DELETE_PER_RUN);
   let deleted = 0;
-  for (const name of await listStatsKeys(env)) {
-    const date = name.slice(STATS_PREFIX.length, STATS_PREFIX.length + 10);
-    if (date < cutoff) {
-      try {
-        await env.RULES_KV.delete(name);
-        deleted += 1;
-      } catch {
-        // 单条删除失败不影响其余清理。
-      }
-    }
+  for (let i = 0; i < expired.length; i += STATS_BATCH_SIZE) {
+    const batch = expired.slice(i, i + STATS_BATCH_SIZE);
+    const outcomes = await Promise.all(
+      batch.map(async (name) => {
+        try {
+          await env.RULES_KV.delete(name);
+          return 1;
+        } catch {
+          return 0;
+        }
+      })
+    );
+    for (const n of outcomes) deleted += n;
   }
   return deleted;
 }
 
 export function resetStatsForTest(): void {
   isolateId = null;
+  state.currentDate = "";
   state.total = 0;
   state.blocked = 0;
   state.top = new Map<string, number>();

@@ -140,7 +140,7 @@ describe("DoH worker", () => {
     expect(redirect).toBe("manual");
     expect(parseDnsMessage(forwarded).opt).not.toBeNull();
     // 无 answer 记录时按默认 TTL 缓存
-    expect(response.headers.get("cache-control")).toBe("public, max-age=60");
+    expect(response.headers.get("cache-control")).toBe("private, max-age=60");
   });
 
   it("routes foreign GET to Google and supports base64url", async () => {
@@ -167,7 +167,7 @@ describe("DoH worker", () => {
     expect(destinations).toEqual(["https://dns.google/dns-query"]);
   });
 
-  it("falls back to CF-Connecting-IP when XFF has no public address", async () => {
+  it("prefers CF-Connecting-IP over spoofable X-Forwarded-For", async () => {
     const { env } = await envWithRules();
     let forwarded = new Uint8Array();
     vi.stubGlobal(
@@ -183,7 +183,7 @@ describe("DoH worker", () => {
     const response = await handleRequest(
       new Request(`https://worker.example/doh?dns=${base64Url(query)}`, {
         headers: {
-          "x-forwarded-for": "10.0.0.1, 192.168.1.1",
+          "x-forwarded-for": "1.2.3.4, 192.168.1.1",
           "cf-connecting-ip": "8.8.4.123"
         }
       }),
@@ -319,9 +319,9 @@ describe("DoH worker", () => {
     expect(await badGet.text()).toBe("");
 
     const wrongPath = await handleRequest(new Request("https://worker.example/"), env);
-    // 纯 DoH 域名的非 DoH 路径返回提示文案
-    expect(wrongPath.status).toBe(200);
-    expect(await wrongPath.text()).toContain("DNS-over-HTTPS endpoint");
+    // 非 DoH 路径返回空 404，不向扫描器暴露端点路径
+    expect(wrongPath.status).toBe(404);
+    expect(await wrongPath.text()).toBe("");
 
     const wrongType = await handleRequest(
       new Request("https://worker.example/doh", {
@@ -414,7 +414,7 @@ describe("ad blocking", () => {
     expect(parseDnsMessage(body).question.name.ruleName).toBe("ads.g.doubleclick.net");
     // 负缓存：Authority 区必须带 1 条 SOA，否则部分 OS 解析器不会缓存拦截结论
     expect(parseDnsMessage(body).authorityCount).toBe(1);
-    expect(response.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(response.headers.get("cache-control")).toBe("private, max-age=300");
   });
 
   it("forwards queries for allowlisted domains even when blacklisted", async () => {
@@ -560,7 +560,7 @@ describe("ad blocking", () => {
     const first = await handleRequest(buildRequest(), env);
     const firstBody = new Uint8Array(await first.arrayBuffer());
     expect(readU16(firstBody, 2) & 0xf).toBe(3); // NXDOMAIN
-    expect(first.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(first.headers.get("cache-control")).toBe("private, max-age=300");
 
     // 同一个伪装域名再次查询：命中拦截缓存，不再付上游 RTT
     const second = await handleRequest(buildRequest(), env);
@@ -709,7 +709,7 @@ describe("ad blocking", () => {
       }),
       env
     );
-    expect(response.headers.get("cache-control")).toBe("public, max-age=1800");
+    expect(response.headers.get("cache-control")).toBe("private, max-age=1800");
   });
 
   it("exposes aggregated stats behind the token gate", async () => {
@@ -732,7 +732,7 @@ describe("ad blocking", () => {
     expect(noToken.status).toBe(404);
 
     const stats = await handleRequest(
-      new Request("https://worker.example/stats?token=secret"),
+      new Request("https://worker.example/stats", { headers: { "x-stats-token": "secret" } }),
       env
     );
     expect(stats.status).toBe(200);
@@ -902,7 +902,7 @@ describe("performance: SWR cache and hedged upstreams", () => {
     await flushStats(env);
 
     const stats = await handleRequest(
-      new Request("https://worker.example/stats?token=secret"),
+      new Request("https://worker.example/stats", { headers: { "x-stats-token": "secret" } }),
       env
     );
     const body = (await stats.json()) as {
@@ -1151,5 +1151,59 @@ describe("cron scheduling", () => {
 
     await runScheduledTasks(env);
     expect(urls).toContain("https://anti-ad.net/domains.txt");
+  });
+});
+
+describe("security hardening", () => {
+  beforeEach(() => {
+    resetRuleCacheForTest();
+    resetAdListCacheForTest();
+    resetDnsCacheForTest();
+    resetStatsForTest();
+    vi.restoreAllMocks();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+
+  it("refuses ANY (255) and AXFR (252) queries without forwarding upstream", async () => {
+    const { env } = await envWithRules();
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    for (const qtype of [255, 252, 251]) {
+      const response = await handleRequest(
+        new Request("https://worker.example/doh", {
+          method: "POST",
+          headers: { "content-type": "application/dns-message" },
+          body: toArrayBuffer(makeQuery("example.net", qtype))
+        }),
+        env
+      );
+      expect(response.status).toBe(200);
+      const body = new Uint8Array(await response.arrayBuffer());
+      expect(readU16(body, 2) & 0x000f).toBe(5); // REFUSED
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("respects configurable FORCE_DOMESTIC_DOMAINS without hardcoding GitHub", async () => {
+    const { env } = await envWithRules(undefined, {
+      overrides: { FORCE_DOMESTIC_DOMAINS: "custom-cn.example" }
+    });
+    const destinations: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        destinations.push(String(input));
+        const body = new Uint8Array(init?.body as ArrayBuffer);
+        return new Response(toArrayBuffer(makeResponseFromQuery(body)), {
+          headers: { "content-type": "application/dns-message" }
+        });
+      })
+    );
+    await postDnsQuery(env, "github.com", 1, {});
+    await postDnsQuery(env, "api.custom-cn.example", 1, {});
+    expect(destinations).toEqual([
+      "https://dns.google/dns-query",
+      "https://dns.alidns.com/dns-query"
+    ]);
   });
 });

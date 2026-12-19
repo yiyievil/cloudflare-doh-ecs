@@ -348,7 +348,12 @@ export async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
 }
 
 async function readManifest(env: Env): Promise<RuleManifest | null> {
-  const manifest = await env.RULES_KV.get<RuleManifest>(ACTIVE_MANIFEST_KEY, "json");
+  let manifest: RuleManifest | null;
+  try {
+    manifest = await env.RULES_KV.get<RuleManifest>(ACTIVE_MANIFEST_KEY, "json");
+  } catch {
+    return null;
+  }
   if (
     manifest === null ||
     typeof manifest.active !== "string" ||
@@ -364,8 +369,11 @@ async function readManifest(env: Env): Promise<RuleManifest | null> {
 }
 
 // manifest 携带的 index 只作加速缓存：边界不合法时退回全量扫描，不让坏元数据阻断加载。
-function indexFromManifest(value: RuleManifest["index"], length: number): RuleIndex | null {
-  if (value === undefined) return null;
+function indexFromManifest(
+  value: RuleManifest["index"] | null | undefined,
+  length: number
+): RuleIndex | null {
+  if (value === undefined || value === null) return null;
   const { plainStart, plainEnd, fullStart, fullEnd, regexpStart } = value;
   if (
     !Number.isInteger(plainStart) ||
@@ -393,7 +401,7 @@ async function loadVersion(
   version: string,
   expectedSize: number | null,
   now: number,
-  manifestIndex?: RuleManifest["index"]
+  manifestIndex?: RuleManifest["index"] | null
 ): Promise<LoadedRules | null> {
   const buffer = await env.RULES_KV.get(version, "arrayBuffer");
   if (buffer === null || (expectedSize !== null && buffer.byteLength !== expectedSize)) {
@@ -435,7 +443,7 @@ async function refreshRules(env: Env, now: number, force: boolean): Promise<Load
       return active;
     }
     if (manifest.previous !== null) {
-      const previous = await loadVersion(env, manifest.previous, null, now);
+      const previous = await loadVersion(env, manifest.previous, null, now, manifest.previousIndex);
       if (previous !== null) {
         cachedRules = previous;
         return previous;
@@ -518,13 +526,20 @@ export async function updateRules(
       : oldManifest.active === version
         ? oldManifest.previous
         : oldManifest.active;
+  const previousIndex =
+    oldManifest === null
+      ? null
+      : oldManifest.active === version
+        ? (oldManifest.previousIndex ?? null)
+        : (oldManifest.index ?? null);
   const manifest: RuleManifest = {
     active: version,
     previous,
     sha256,
     size: buffer.byteLength,
     updatedAt: new Date().toISOString(),
-    index
+    index,
+    previousIndex
   };
   await env.RULES_KV.put(ACTIVE_MANIFEST_KEY, JSON.stringify(manifest));
 
