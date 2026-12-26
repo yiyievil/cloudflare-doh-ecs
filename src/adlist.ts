@@ -420,8 +420,8 @@ async function refreshLists(
     return cachedLists;
   }
   try {
-    const allow = await loadAllowlist(env);
-    const manifest = await readAdManifest(env);
+    // 并发读取白名单与主列表清单，减少冷启动串行 KV 往返
+    const [allow, manifest] = await Promise.all([loadAllowlist(env), readAdManifest(env)]);
     if (manifest === null) {
       const block = cachedLists?.block ?? null;
       const checkedAt = block === null ? now - AD_RECHECK_MS + AD_FAILURE_RETRY_MS : now;

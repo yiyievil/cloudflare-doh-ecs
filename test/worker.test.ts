@@ -25,6 +25,8 @@ function craftUpstreamResponse(query: Uint8Array, records: CraftRecord[]): Uint8
   header[2] = (header[2] ?? 0) | 0x80;
   header[3] = (header[3] ?? 0) | 0x80;
   writeU16(header, 6, records.length);
+  writeU16(header, 8, 0);
+  writeU16(header, 10, 0);
   const parts: Uint8Array[] = [header, query.slice(12, parsed.question.endOffset)];
   for (const record of records) {
     const answer = new Uint8Array(12 + record.rdata.length);
@@ -1204,6 +1206,156 @@ describe("security hardening", () => {
     expect(destinations).toEqual([
       "https://dns.google/dns-query",
       "https://dns.alidns.com/dns-query"
+    ]);
+  });
+});
+
+describe("cold-start parallelism & L2 edge cache", () => {
+  class MemoryEdgeCache {
+    readonly store = new Map<string, Response>();
+    async match(request: Request | string): Promise<Response | undefined> {
+      const key = typeof request === "string" ? request : request.url;
+      const found = this.store.get(key);
+      return found === undefined ? undefined : found.clone();
+    }
+    async put(request: Request | string, response: Response): Promise<void> {
+      const key = typeof request === "string" ? request : request.url;
+      this.store.set(key, response.clone());
+    }
+  }
+
+  beforeEach(() => {
+    resetRuleCacheForTest();
+    resetAdListCacheForTest();
+    resetDnsCacheForTest();
+    resetStatsForTest();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("serves from L2 caches.default after isolate L1 reset with rewritten transaction ID", async () => {
+    const { env } = await envWithRules();
+    const edgeCache = new MemoryEdgeCache();
+    vi.stubGlobal("caches", { default: edgeCache });
+
+    let upstreamCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+        upstreamCalls += 1;
+        const body = new Uint8Array(init?.body as ArrayBuffer);
+        const answer = craftUpstreamResponse(body, [
+          { type: 1, ttl: 120, rdata: new Uint8Array([93, 184, 216, 34]) }
+        ]);
+        return new Response(toArrayBuffer(answer), {
+          headers: { "content-type": "application/dns-message" }
+        });
+      })
+    );
+
+    const pending: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (promise: Promise<unknown>) => void pending.push(promise) };
+
+    const q1 = makeQuery("edge-hit.example", 1, { id: 0x1111 });
+    const res1 = await handleRequest(
+      requestWithCountry(
+        new Request("https://worker.example/doh", {
+          method: "POST",
+          headers: {
+            "content-type": "application/dns-message",
+            "cf-connecting-ip": "1.2.3.4"
+          },
+          body: toArrayBuffer(q1)
+        }),
+        "US"
+      ),
+      env,
+      ctx
+    );
+    await Promise.all(pending);
+    expect(res1.status).toBe(200);
+    expect(upstreamCalls).toBe(1);
+    expect(edgeCache.store.size).toBe(1);
+
+    // 模拟 Isolate 重启：清空 L1 内存缓存
+    resetDnsCacheForTest();
+
+    const q2 = makeQuery("edge-hit.example", 1, { id: 0x2222 });
+    const res2 = await handleRequest(
+      requestWithCountry(
+        new Request("https://worker.example/doh", {
+          method: "POST",
+          headers: {
+            "content-type": "application/dns-message",
+            "cf-connecting-ip": "1.2.3.99" // 同 /24 子网应命中 L2
+          },
+          body: toArrayBuffer(q2)
+        }),
+        "US"
+      ),
+      env,
+      ctx
+    );
+    expect(res2.status).toBe(200);
+    expect(upstreamCalls).toBe(1); // L2 命中，未打上游
+    expect(res2.headers.get("cache-control")).toMatch(/^private, max-age=\d+$/);
+    const body2 = new Uint8Array(await res2.arrayBuffer());
+    expect(readU16(body2, 0)).toBe(0x2222);
+
+    // 不同 /24 子网不得共享 L2 缓存
+    resetDnsCacheForTest();
+    const q3 = makeQuery("edge-hit.example", 1, { id: 0x3333 });
+    const res3 = await handleRequest(
+      requestWithCountry(
+        new Request("https://worker.example/doh", {
+          method: "POST",
+          headers: {
+            "content-type": "application/dns-message",
+            "cf-connecting-ip": "5.6.7.8"
+          },
+          body: toArrayBuffer(q3)
+        }),
+        "US"
+      ),
+      env,
+      ctx
+    );
+    expect(res3.status).toBe(200);
+    expect(upstreamCalls).toBe(2);
+  });
+
+  it("loads adlist allowlist, adlist manifest, and domestic rules manifest concurrently on cold start", async () => {
+    const { env } = await envWithRules();
+    const originalGet = env.RULES_KV.get.bind(env.RULES_KV);
+    const startedKeys: string[] = [];
+    const gates: Array<() => void> = [];
+
+    env.RULES_KV.get = (async (key: string, type?: unknown) => {
+      startedKeys.push(key);
+      if (key === "adlist:allowlist" || key === "adlist:active" || key === "rules:active") {
+        await new Promise<void>((resolve) => {
+          gates.push(resolve);
+          if (gates.length === 3) {
+            for (const release of gates) release();
+          }
+        });
+      }
+      return await originalGet(key, type as never);
+    }) as typeof env.RULES_KV.get;
+
+    captureForwarded();
+    const res = await postDnsQuery(env, "parallel-cold.example", 1, {});
+    expect(res.status).toBe(200);
+    // 三个首轮 KV 读取必须并发发起，否则门闩永远不会凑齐 3 个而超时死锁
+    expect(startedKeys.slice(0, 3).sort()).toEqual([
+      "adlist:active",
+      "adlist:allowlist",
+      "rules:active"
     ]);
   });
 });

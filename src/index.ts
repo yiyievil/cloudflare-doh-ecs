@@ -45,6 +45,9 @@ const CACHE_DEFAULT_TTL = 60;
 const BLOCKED_CACHE_TTL = 300;
 // 过期后仍可立即应答的窗口；应答同时后台刷新（stale-while-revalidate）
 const STALE_WINDOW_MS = 30 * 60 * 1000;
+const STALE_WINDOW_SECONDS = Math.floor(STALE_WINDOW_MS / 1000);
+// PoP 级 L2 边缘缓存（caches.default）内部键前缀；仅在 handler 内惰性访问，严禁全局作用域调用
+const EDGE_CACHE_ORIGIN = "https://doh-edge-cache.internal/v1/";
 // 主路上游超过该时长未应答即启动备路对冲，先到先用
 const HEDGE_DELAY_MS = 150;
 
@@ -116,6 +119,28 @@ function dnsCacheDelete(key: string): void {
   dnsCache.delete(key);
 }
 
+function dnsCacheInsert(key: string, entry: DnsCacheEntry): void {
+  if (key === "" || entry.body.byteLength > MAX_CACHEABLE_RESPONSE_BYTES) return;
+  dnsCacheDelete(key);
+  while (
+    dnsCache.size >= DNS_CACHE_MAX_SIZE ||
+    dnsCacheBytes + entry.body.byteLength > DNS_CACHE_MAX_BYTES
+  ) {
+    const firstKey = dnsCache.keys().next().value;
+    if (firstKey === undefined) break;
+    dnsCacheDelete(firstKey);
+  }
+  const copy = entry.body.slice();
+  dnsCache.set(key, {
+    body: copy,
+    expiresAt: entry.expiresAt,
+    staleUntil: entry.staleUntil,
+    maxAge: entry.maxAge,
+    adVersion: entry.adVersion
+  });
+  dnsCacheBytes += copy.byteLength;
+}
+
 function dnsCacheSet(
   key: string,
   body: Uint8Array,
@@ -123,25 +148,94 @@ function dnsCacheSet(
   adVersion: string | null
 ): void {
   if (key === "" || body.byteLength > MAX_CACHEABLE_RESPONSE_BYTES) return;
-  dnsCacheDelete(key);
-  while (
-    dnsCache.size >= DNS_CACHE_MAX_SIZE ||
-    dnsCacheBytes + body.byteLength > DNS_CACHE_MAX_BYTES
-  ) {
-    const firstKey = dnsCache.keys().next().value;
-    if (firstKey === undefined) break;
-    dnsCacheDelete(firstKey);
-  }
-  const copy = body.slice();
   const expiresAt = Date.now() + ttlSeconds * 1000;
-  dnsCache.set(key, {
-    body: copy,
+  dnsCacheInsert(key, {
+    body,
     expiresAt,
     staleUntil: expiresAt + STALE_WINDOW_MS,
     maxAge: ttlSeconds,
     adVersion
   });
-  dnsCacheBytes += copy.byteLength;
+}
+
+function getEdgeCache(): Cache | null {
+  try {
+    const storage = (globalThis as { caches?: { default?: Cache } }).caches;
+    return storage?.default ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function edgeCacheRequest(cacheKey: string, adVersion: string | null): Request {
+  const versionPart = encodeURIComponent(adVersion ?? "none");
+  const keyPart = encodeURIComponent(cacheKey);
+  return new Request(`${EDGE_CACHE_ORIGIN}${versionPart}/${keyPart}`, { method: "GET" });
+}
+
+async function edgeCacheGet(
+  cacheKey: string,
+  adVersion: string | null
+): Promise<DnsCacheEntry | null> {
+  if (cacheKey === "") return null;
+  const cache = getEdgeCache();
+  if (cache === null) return null;
+  try {
+    const matched = await cache.match(edgeCacheRequest(cacheKey, adVersion));
+    if (matched === undefined) return null;
+    const expiresAt = Number(matched.headers.get("x-doh-expires-at"));
+    const staleUntil = Number(matched.headers.get("x-doh-stale-until"));
+    const maxAge = Number(matched.headers.get("x-doh-max-age"));
+    if (!Number.isFinite(expiresAt) || !Number.isFinite(staleUntil) || !Number.isFinite(maxAge)) {
+      return null;
+    }
+    const buffer = await matched.arrayBuffer();
+    if (buffer.byteLength < 12 || buffer.byteLength > MAX_CACHEABLE_RESPONSE_BYTES) {
+      return null;
+    }
+    return {
+      body: new Uint8Array(buffer),
+      expiresAt,
+      staleUntil,
+      maxAge,
+      adVersion
+    };
+  } catch {
+    return null;
+  }
+}
+
+function edgeCachePut(
+  cacheKey: string,
+  body: Uint8Array,
+  ttlSeconds: number,
+  adVersion: string | null,
+  ctx?: WaitUntil
+): void {
+  if (cacheKey === "" || body.byteLength > MAX_CACHEABLE_RESPONSE_BYTES) return;
+  const cache = getEdgeCache();
+  if (cache === null) return;
+  const expiresAt = Date.now() + ttlSeconds * 1000;
+  const staleUntil = expiresAt + STALE_WINDOW_MS;
+  const edgeMaxAge = ttlSeconds + STALE_WINDOW_SECONDS;
+  // 内部 caches.default 键已包含 adVersion + question + DO + ECS 子网，彼此严格隔离；
+  // 返回给客户端的外层 HTTP 响应仍由 dnsResponse() 强制设置 Cache-Control: private。
+  const response = new Response(toArrayBuffer(body.slice()), {
+    status: 200,
+    headers: {
+      "Content-Type": DNS_CONTENT_TYPE,
+      "Cache-Control": `public, max-age=${edgeMaxAge}`,
+      "X-Doh-Expires-At": String(expiresAt),
+      "X-Doh-Stale-Until": String(staleUntil),
+      "X-Doh-Max-Age": String(ttlSeconds)
+    }
+  });
+  const task = Promise.resolve()
+    .then(() => cache.put(edgeCacheRequest(cacheKey, adVersion), response))
+    .catch(() => undefined);
+  if (ctx !== undefined) {
+    ctx.waitUntil(task);
+  }
 }
 
 function resetDnsCacheForTest(): void {
@@ -430,22 +524,6 @@ function buildBlockedBody(
   return buildNxdomainWithSoa(query, question);
 }
 
-async function determineDomestic(
-  env: Env,
-  config: WorkerConfig,
-  parsed: DnsMessageInfo
-): Promise<boolean> {
-  // SVCB/HTTPS 走 global 上游以保留完整 ECH 参数；此时跳过国内表查询。
-  if (config.echGlobalHttps && (parsed.question.type === 64 || parsed.question.type === 65)) {
-    return false;
-  }
-  const ruleName = parsed.question.name.ruleName;
-  if (ruleName === null) return false;
-  if (isForcedDomestic(ruleName, config.forceDomesticDomains)) return true;
-  const rules = await ensureRules(env);
-  return rules !== null && isDomesticDomain(rules, ruleName);
-}
-
 // CNAME 链检查：追踪域名常借品牌域名 CNAME 伪装，逐级核对黑/白名单。
 // 链上任一成员命中白名单即整链放行；否则返回第一个命中的黑名单成员。
 function firstBlockedCname(
@@ -498,17 +576,15 @@ function kickStaleRefresh(
           // 域名在条目存续期间被列入黑名单：把拦截结论顶掉旧缓存，
           // 否则每次过期都要为同一个伪装域名再打一次上游
           recordBlocked(chainBlocked);
-          dnsCacheSet(
-            cacheKey,
-            buildBlockedBody(originalQuery, config, parsed.question),
-            BLOCKED_CACHE_TTL,
-            adVersion
-          );
+          const blockedBody = buildBlockedBody(originalQuery, config, parsed.question);
+          dnsCacheSet(cacheKey, blockedBody, BLOCKED_CACHE_TTL, adVersion);
+          edgeCachePut(cacheKey, blockedBody, BLOCKED_CACHE_TTL, adVersion, ctx);
           return;
         }
       }
       const ttl = clampTtl(minAnswerTtl(result.info) ?? CACHE_DEFAULT_TTL);
       dnsCacheSet(cacheKey, result.body, ttl, adVersion);
+      edgeCachePut(cacheKey, result.body, ttl, adVersion, ctx);
     } catch {
       // 后台刷新失败保持静默，旧条目继续可用直到滑出 stale 窗口。
     } finally {
@@ -535,7 +611,8 @@ async function resolveAndCache(
   forwardedQuery: Uint8Array,
   adLists: AdBlockLists | null,
   adVersion: string | null,
-  domestic: boolean
+  domestic: boolean,
+  ctx?: WaitUntil
 ): Promise<DnsFetchOutcome | null> {
   const group = domestic ? "domestic" : "global";
   const result = await resolveFromUpstreams(
@@ -553,12 +630,14 @@ async function resolveAndCache(
       recordBlocked(chainBlocked);
       const blockedBody = buildBlockedBody(originalQuery, config, parsed.question);
       dnsCacheSet(cacheKey, blockedBody, BLOCKED_CACHE_TTL, adVersion);
+      edgeCachePut(cacheKey, blockedBody, BLOCKED_CACHE_TTL, adVersion, ctx);
       return { body: blockedBody, maxAge: BLOCKED_CACHE_TTL };
     }
   }
 
   const ttl = clampTtl(minAnswerTtl(result.info) ?? CACHE_DEFAULT_TTL);
   dnsCacheSet(cacheKey, result.body, ttl, adVersion);
+  edgeCachePut(cacheKey, result.body, ttl, adVersion, ctx);
   return { body: result.body, maxAge: ttl };
 }
 
@@ -585,10 +664,21 @@ async function handleDns(
   }
 
   const qname = parsed.question.name.ruleName;
+  // SVCB/HTTPS 走 global 上游以保留完整 ECH 参数；此时无需查国内规则表。
+  const skipRulesForEch =
+    config.echGlobalHttps && (parsed.question.type === 64 || parsed.question.type === 65);
+  const forcedDomestic = qname !== null && isForcedDomestic(qname, config.forceDomesticDomains);
+  const needsRules = !skipRulesForEch && qname !== null && !forcedDomestic;
+
+  // 冷启动并发拉取广告表与国内规则表，将 5 步串行 KV 瀑布压缩为 2 步
+  const rulesPromise = needsRules ? ensureRules(env).catch(() => null) : null;
   let adLists: AdBlockLists | null = null;
   if (config.adblockEnabled && qname !== null) {
     adLists = await ensureAdLists(env);
     if (adLists !== null && classifyDomain(adLists, qname) === "block") {
+      if (rulesPromise !== null && ctx !== undefined) {
+        ctx.waitUntil(rulesPromise);
+      }
       recordBlocked(qname);
       return dnsResponse(
         buildBlockedBody(originalQuery, config, parsed.question),
@@ -599,7 +689,15 @@ async function handleDns(
   }
   const adVersion = adLists?.block?.version ?? null;
 
-  const domestic = await determineDomestic(env, config, parsed);
+  let domestic: boolean;
+  if (skipRulesForEch || qname === null) {
+    domestic = false;
+  } else if (forcedDomestic) {
+    domestic = true;
+  } else {
+    const rules = rulesPromise !== null ? await rulesPromise : await ensureRules(env);
+    domestic = rules !== null && isDomesticDomain(rules, qname);
+  }
   // 测试环境或直接 fetch 构造的请求可能没有 Cloudflare 的 cf 元数据。
   const country = (request.cf as { country?: string } | undefined)?.country;
 
@@ -667,6 +765,36 @@ async function handleDns(
     dnsCacheDelete(cacheKey);
   }
 
+  // L1 内存缓存未命中时查 PoP 级 L2 边缘缓存（caches.default），避免 Isolate 重启后反复回源
+  if (cacheKey !== "") {
+    const edgeEntry = await edgeCacheGet(cacheKey, adVersion);
+    if (edgeEntry !== null) {
+      if (now <= edgeEntry.expiresAt) {
+        dnsCacheInsert(cacheKey, edgeEntry);
+        recordCacheHit();
+        const remaining = Math.max(1, Math.ceil((edgeEntry.expiresAt - now) / 1000));
+        return dnsResponse(withTransactionId(edgeEntry.body, originalQuery), 200, remaining);
+      }
+      if (now <= edgeEntry.staleUntil) {
+        dnsCacheInsert(cacheKey, edgeEntry);
+        recordCacheHit(true);
+        if (ctx !== undefined) {
+          kickStaleRefresh(
+            cacheKey,
+            env,
+            config,
+            ctx,
+            originalQuery,
+            parsed,
+            effectiveSubnet,
+            domestic
+          );
+        }
+        return dnsResponse(withTransactionId(edgeEntry.body, originalQuery), 200);
+      }
+    }
+  }
+
   let forwardedQuery: Uint8Array;
   try {
     forwardedQuery = rewriteEcs(originalQuery, parsed, effectiveSubnet);
@@ -688,7 +816,8 @@ async function handleDns(
       forwardedQuery,
       adLists,
       adVersion,
-      domestic
+      domestic,
+      ctx
     );
     if (cacheKey !== "") inflightQueries.set(cacheKey, shared);
   }
